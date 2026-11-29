@@ -7,20 +7,32 @@ on:
       - 'docs/**/*.md'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   mark-reviewed:
     if: github.event.pull_request.merged == true
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
+      - name: Create Ukiyo Bot installation token
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.UKIYO_BOT_APP_ID }}
+          private-key: ${{ secrets.UKIYO_BOT_PRIVATE_KEY }}
+          repositories: ukiyo
+
       - uses: actions/checkout@v4
         with:
           ref: main
           fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
 
       - name: Mark changed OKF documents as reviewed
         env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           MERGED_BY: ${{ github.event.pull_request.merged_by.login }}
           MERGED_AT: ${{ github.event.pull_request.merged_at }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
@@ -78,8 +90,8 @@ jobs:
               print("No OKF-1 documents found among changed documentation.")
               raise SystemExit(0)
 
-          subprocess.run(["git", "config", "user.name", "github-actions[bot]"], check=True)
-          subprocess.run(["git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"], check=True)
+          subprocess.run(["git", "config", "user.name", "ukiyo-bot"], check=True)
+          subprocess.run(["git", "config", "user.email", "ukiyo-bot[bot]@users.noreply.github.com"], check=True)
           subprocess.run(["git", "add", *updated], check=True)
           subprocess.run(["git", "commit", "-m", "docs: mark merged OKF documents reviewed"], check=True)
           subprocess.run(["git", "push", "origin", "main"], check=True)
