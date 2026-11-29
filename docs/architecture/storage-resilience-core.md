@@ -1,10 +1,10 @@
 ---
 format: OKF-1
 id: ukiyo-storage-resilience-core
-version: 2
+version: 3
 status: proposed
 created: 2026-11-29
-updated: 2026-11-29T14:44:00Z
+updated: 2026-11-29T15:46:42Z
 author: AI-generated (ChatGPT)
 generator: OpenAI ChatGPT
 human_reviewed: false
@@ -48,5 +48,3 @@ Never retire source before destination read-back verification and policy re-eval
 ## Risks / open questions
 Policy semantics and resource snapshots need evolution; this proposal intentionally avoids implementing cost optimization, erasure coding, provider-specific behavior, or distributed locking.
 
-## OKF certification test
-This small revision increments the OKF document version to exercise the producer-side validation and certification lifecycle.
