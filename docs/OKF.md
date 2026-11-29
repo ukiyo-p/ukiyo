@@ -9,7 +9,7 @@ id: document-id
 version: 1
 status: draft | proposed | accepted | implemented | superseded
 created: YYYY-MM-DD
-updated: YYYY-MM-DD
+updated: YYYY-MM-DDTHH:MM:SSZ
 author: AI-generated (ChatGPT)
 generator: OpenAI ChatGPT
 human_reviewed: false
@@ -30,7 +30,7 @@ Rules:
 
 ### Producer requirements (pre-merge CI)
 
-- Each substantive revision MUST increment integer `version` and update `updated`.
+- Each substantive revision MUST increment integer `version` and set `updated` to a valid ISO 8601 timestamp including timezone (for example, `2026-11-29T14:40:59Z`).\n- When a version increments, `updated` MUST be later than the prior version's timestamp; same-day revisions are supported.
 - A version increment invalidates prior review metadata. The revised document MUST set `status: proposed`, `human_reviewed: false`, `reviewer: null`, and `review_date: null`.
 - Review metadata from an earlier version MUST NOT carry forward.
 - Version decreases, missing versions, or non-integer versions are invalid.
