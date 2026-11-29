@@ -28,9 +28,17 @@ Rules:
 
 ## Version and review lifecycle
 
+### Producer requirements (pre-merge CI)
+
 - Each substantive revision MUST increment integer `version` and update `updated`.
 - A version increment invalidates prior review metadata. The revised document MUST set `status: proposed`, `human_reviewed: false`, `reviewer: null`, and `review_date: null`.
 - Review metadata from an earlier version MUST NOT carry forward.
-- A new version requires fresh human review before it is accepted. The merge of the version-bump PR alone does not automatically certify that new version.
-- The review-metadata automation MUST detect version changes between the PR base and head. If the version has increased, it resets review fields and MUST NOT mark the document accepted or reviewed.
-- Version decreases, missing versions, or non-integer versions are invalid and must not be auto-reviewed.
+- Version decreases, missing versions, or non-integer versions are invalid.
+- CI validates these producer rules before merge. It does not certify human review.
+
+### Certification (post-merge automation)
+
+- A merged PR reviewed and approved by the designated human reviewer is the certification event.
+- Post-merge automation records `status: accepted`, `human_reviewed: true`, `reviewer: macmiranda`, and `review_date` (the merge date).
+- Certification is applied to the OKF document versions included in that merged PR. It does not substitute for required PR review protections.
+- Certification metadata is written by the Ukiyo Bot GitHub App after merge.
