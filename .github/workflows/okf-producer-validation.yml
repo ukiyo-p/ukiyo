@@ -21,7 +21,7 @@ jobs:
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           python3 - <<'PY'
-          import re, subprocess, os, sys
+          import re, subprocess, os, sys\n          from datetime import datetime
 
           base, head = os.environ["BASE"], os.environ["HEAD"]
           paths = subprocess.check_output(["git", "diff", "--name-only", "--diff-filter=ACMR", base, head], text=True).splitlines()
@@ -49,6 +49,11 @@ jobs:
               for k in ("created","updated","author","generator","status","human_reviewed","reviewer","review_date"):
                   if k not in fields: errors.append(f"{path}: missing {k}")
               if fields.get("human_reviewed") not in ("true","false"): errors.append(f"{path}: human_reviewed must be boolean")
+          try:
+              updated=datetime.fromisoformat(fields.get("updated","").replace("Z","+00:00"))
+              if updated.tzinfo is None: errors.append(f"{path}: updated must include timezone")
+          except ValueError:
+              errors.append(f"{path}: updated must be a valid ISO 8601 timestamp with timezone")
               if fields.get("human_reviewed")=="false" and (fields.get("reviewer")!="null" or fields.get("review_date")!="null"):
                   errors.append(f"{path}: unreviewed documents must have null reviewer and review_date")
               return fields,ver,text[end+5:]
@@ -64,7 +69,12 @@ jobs:
                       if nv<ov: errors.append(f"{path}: version must not decrease")
                       elif nv==ov and nf.get("updated")!=of.get("updated"): errors.append(f"{path}: updated changed without version increment")
                       elif nv>ov:
-                          if nf.get("updated")==of.get("updated"): errors.append(f"{path}: updated must change with version")
+                          try:
+                              old_updated=datetime.fromisoformat(of.get("updated","").replace("Z","+00:00"))
+                              new_updated=datetime.fromisoformat(nf.get("updated","").replace("Z","+00:00"))
+                              if new_updated<=old_updated: errors.append(f"{path}: updated timestamp must advance with version")
+                          except ValueError:
+                              errors.append(f"{path}: updated timestamps must be valid ISO 8601 values")
                           if nf.get("status")!="proposed" or nf.get("human_reviewed")!="false" or nf.get("reviewer")!="null" or nf.get("review_date")!="null":
                               errors.append(f"{path}: version bump must reset certification to proposed/unreviewed/null")
               else:
