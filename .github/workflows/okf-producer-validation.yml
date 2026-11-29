@@ -22,7 +22,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import subprocess, os, sys
-          from datetime import datetime
+          from datetime import datetime, timezone
 
           base, head = os.environ["BASE"], os.environ["HEAD"]
           paths = subprocess.check_output(["git", "diff", "--name-only", "--diff-filter=ACMR", base, head], text=True).splitlines()
@@ -74,6 +74,9 @@ jobs:
                           try:
                               old_updated=datetime.fromisoformat(of.get("updated","").replace("Z","+00:00"))
                               new_updated=datetime.fromisoformat(nf.get("updated","").replace("Z","+00:00"))
+                              # Legacy OKF documents used date-only values; interpret them as UTC midnight.
+                              if old_updated.tzinfo is None: old_updated=old_updated.replace(tzinfo=timezone.utc)
+                              if new_updated.tzinfo is None: new_updated=new_updated.replace(tzinfo=timezone.utc)
                               if new_updated<=old_updated: errors.append(f"{path}: updated timestamp must advance with version")
                           except ValueError:
                               errors.append(f"{path}: updated timestamps must be valid ISO 8601 values")
