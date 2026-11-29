@@ -1,7 +1,7 @@
 ---
 format: OKF-1
 id: ukiyo-storage-resilience-core
-version: 1
+version: 2
 status: proposed
 created: 2026-11-29
 updated: 2026-11-29
@@ -47,3 +47,6 @@ Never retire source before destination read-back verification and policy re-eval
 
 ## Risks / open questions
 Policy semantics and resource snapshots need evolution; this proposal intentionally avoids implementing cost optimization, erasure coding, provider-specific behavior, or distributed locking.
+
+## OKF certification test
+This small revision increments the OKF document version to exercise the producer-side validation and certification lifecycle.
