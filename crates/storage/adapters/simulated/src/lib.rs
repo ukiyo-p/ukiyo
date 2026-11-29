@@ -1,0 +1,1 @@
+//! Simulated storage adapter scaffold.
