@@ -94,7 +94,7 @@ jobs:
               if end < 0:
                   return None
               front, body = text[:end + 5], text[end + 5:]
-              if not re.search(r"(?m)^format:\\s*OKF-1\\s*$", front):
+              if not re.search(r"(?m)^format:\s*OKF-1\s*$", front):
                   return None
               return front, body, text
 
