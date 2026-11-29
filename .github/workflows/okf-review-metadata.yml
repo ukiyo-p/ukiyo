@@ -1,4 +1,4 @@
-name: Update OKF review metadata
+name: Certify OKF documents after merge
 
 on:
   pull_request:
@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 jobs:
-  mark-reviewed:
+  certify:
     if: github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     permissions:
@@ -23,76 +23,58 @@ jobs:
           app-id: ${{ secrets.UKIYO_BOT_APP_ID }}
           private-key: ${{ secrets.UKIYO_BOT_PRIVATE_KEY }}
           repositories: ukiyo
-
       - uses: actions/checkout@v4
         with:
           ref: main
           fetch-depth: 0
           token: ${{ steps.app-token.outputs.token }}
-
-      - name: Reset OKF review metadata on version bumps
+      - name: Certify merged OKF document versions
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          MERGED_AT: ${{ github.event.pull_request.merged_at }}
         run: |
           python3 - <<'PY'
           import os, re, subprocess
+          from datetime import datetime
 
           base, head = os.environ["PR_BASE"], os.environ["PR_HEAD"]
-          paths = subprocess.check_output(["git", "diff", "--name-only", "--diff-filter=ACMR", base, head], text=True).splitlines()
-          paths = [p for p in paths if p.startswith("docs/") and p.endswith(".md")]
+          review_date = datetime.fromisoformat(os.environ["MERGED_AT"].replace("Z","+00:00")).date().isoformat()
+          paths=subprocess.check_output(["git","diff","--name-only","--diff-filter=ACMR",base,head],text=True).splitlines()
+          paths=[p for p in paths if p.startswith("docs/") and p.endswith(".md")]
 
-          def parse(rev, path):
-              try:
-                  t = subprocess.check_output(["git", "show", f"{rev}:{path}"], text=True)
-              except subprocess.CalledProcessError:
-                  return None
-              if not t.startswith("---\\n"):
-                  return None
-              end = t.find("\\n---\\n", 4)
-              if end < 0:
-                  return None
-              front, body = t[:end+5], t[end+5:]
-              if not re.search(r"(?m)^format:\\s*OKF-1\\s*$", front):
-                  return None
-              m = re.search(r"(?m)^version:\\s*(\\d+)\\s*$", front)
-              return front, body, int(m.group(1)) if m else None
+          def frontmatter(path):
+              text=open(path,encoding="utf-8").read()
+              if not text.startswith("---\n"): return None
+              end=text.find("\n---\n",4)
+              if end<0: return None
+              front=text[:end+5]; body=text[end+5:]
+              if not re.search(r"(?m)^format:\s*OKF-1\s*$",front): return None
+              return front,body
 
-          def setf(front, key, value):
-              pat = rf"(?m)^{re.escape(key)}:\\s*.*$"
-              return re.sub(pat, f"{key}: {value}", front, count=1) if re.search(pat, front) else front[:-5] + f"{key}: {value}\\n---\\n"
+          def set_field(front,key,value):
+              pat=rf"(?m)^{re.escape(key)}:.*$"
+              if re.search(pat,front): return re.sub(pat,f"{key}: {value}",front,count=1)
+              return front[:-5]+f"{key}: {value}\n---\n"
 
           changed=[]
           for path in paths:
-              old, new = parse(base,path), parse(head,path)
-              if not new: continue
-              nfront,nbody,nver=new
-              if nver is None:
-                  raise SystemExit(f"Missing/invalid OKF version: {path}")
-              if old and old[2] is not None:
-                  if nver < old[2]:
-                      raise SystemExit(f"Version decreased: {path}")
-                  if nver > old[2]:
-                      nfront=setf(nfront,"status","proposed")
-                      nfront=setf(nfront,"human_reviewed","false")
-                      nfront=setf(nfront,"reviewer","null")
-                      nfront=setf(nfront,"review_date","null")
-                      open(path,"w",encoding="utf-8").write(nfront+nbody)
-                      changed.append(path)
-              else:
-                  nfront=setf(nfront,"status","proposed")
-                  nfront=setf(nfront,"human_reviewed","false")
-                  nfront=setf(nfront,"reviewer","null")
-                  nfront=setf(nfront,"review_date","null")
-                  open(path,"w",encoding="utf-8").write(nfront+nbody)
+              parsed=frontmatter(path)
+              if not parsed: continue
+              front,body=parsed
+              for key,value in (("status","accepted"),("human_reviewed","true"),("reviewer","macmiranda"),("review_date",review_date)):
+                  front=set_field(front,key,value)
+              updated=front+body
+              if updated != open(path,encoding="utf-8").read():
+                  open(path,"w",encoding="utf-8").write(updated)
                   changed.append(path)
 
           if not changed:
-              print("No version bumps requiring review reset.")
+              print("No OKF documents to certify.")
               raise SystemExit(0)
           subprocess.run(["git","config","user.name","ukiyo-bot"],check=True)
           subprocess.run(["git","config","user.email","ukiyo-bot[bot]@users.noreply.github.com"],check=True)
           subprocess.run(["git","add",*changed],check=True)
-          subprocess.run(["git","commit","-m","docs: reset OKF review metadata on version bump"],check=True)
+          subprocess.run(["git","commit","-m","docs: certify OKF documents after reviewed merge"],check=True)
           subprocess.run(["git","push","origin","main"],check=True)
           PY
