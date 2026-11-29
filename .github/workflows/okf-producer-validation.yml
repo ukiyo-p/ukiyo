@@ -33,7 +33,7 @@ jobs:
               try: return subprocess.check_output(["git", "show", f"{rev}:{path}"], text=True)
               except subprocess.CalledProcessError: return None
 
-          def parse(text, path):
+          def parse(text, path, require_timezone=True):
               if text is None: return None
               if not text.startswith("---\n"): errors.append(f"{path}: missing YAML frontmatter"); return None
               end=text.find("\n---\n",4)
@@ -51,7 +51,7 @@ jobs:
                   if k not in fields: errors.append(f"{path}: missing {k}")
               try:
                   updated=datetime.fromisoformat(fields.get("updated","").replace("Z","+00:00"))
-                  if updated.tzinfo is None: errors.append(f"{path}: updated must include timezone")
+                  if require_timezone and updated.tzinfo is None: errors.append(f"{path}: updated must include timezone")
               except ValueError:
                   errors.append(f"{path}: updated must be a valid ISO 8601 timestamp with timezone")
               if fields.get("human_reviewed") not in ("true","false"): errors.append(f"{path}: human_reviewed must be boolean")
@@ -61,7 +61,7 @@ jobs:
 
           for path in paths:
               old_text=read(base,path)
-              old=parse(old_text,path) if old_text is not None else None
+              old=parse(old_text,path,require_timezone=False) if old_text is not None else None
               new=parse(read(head,path),path)
               if not new: continue
               nf,nv,body=new
