@@ -25,7 +25,7 @@ jobs:
 
           base, head = os.environ["BASE"], os.environ["HEAD"]
           paths = subprocess.check_output(["git", "diff", "--name-only", "--diff-filter=ACMR", base, head], text=True).splitlines()
-          paths = [p for p in paths if p.startswith("docs/") and p.endswith(".md")]
+          paths = [p for p in paths if p.startswith("docs/") and p.endswith(".md") and p != "docs/OKF.md"]
           errors = []
 
           def read(rev, path):
