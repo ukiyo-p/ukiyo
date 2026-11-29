@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/crypto", "crates/protocol", "crates/archive-core",
+  "crates/storage/storage-core", "crates/storage/storage-model",
+  "crates/storage/storage-policy", "crates/storage/storage-placement",
+  "crates/storage/storage-scheduler", "crates/storage/storage-replication",
+  "crates/storage/storage-integrity", "crates/storage/storage-migration",
+  "crates/storage/adapters/local-fs", "crates/storage/adapters/simulated",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
