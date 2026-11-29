@@ -1,0 +1,1 @@
+//! Archive core scaffold.
