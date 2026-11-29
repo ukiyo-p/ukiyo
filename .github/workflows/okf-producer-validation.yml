@@ -21,7 +21,8 @@ jobs:
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           python3 - <<'PY'
-          import re, subprocess, os, sys\n          from datetime import datetime
+          import subprocess, os, sys
+          from datetime import datetime
 
           base, head = os.environ["BASE"], os.environ["HEAD"]
           paths = subprocess.check_output(["git", "diff", "--name-only", "--diff-filter=ACMR", base, head], text=True).splitlines()
@@ -48,18 +49,19 @@ jobs:
               except ValueError: errors.append(f"{path}: version must be an integer"); ver=None
               for k in ("created","updated","author","generator","status","human_reviewed","reviewer","review_date"):
                   if k not in fields: errors.append(f"{path}: missing {k}")
+              try:
+                  updated=datetime.fromisoformat(fields.get("updated","").replace("Z","+00:00"))
+                  if updated.tzinfo is None: errors.append(f"{path}: updated must include timezone")
+              except ValueError:
+                  errors.append(f"{path}: updated must be a valid ISO 8601 timestamp with timezone")
               if fields.get("human_reviewed") not in ("true","false"): errors.append(f"{path}: human_reviewed must be boolean")
-          try:
-              updated=datetime.fromisoformat(fields.get("updated","").replace("Z","+00:00"))
-              if updated.tzinfo is None: errors.append(f"{path}: updated must include timezone")
-          except ValueError:
-              errors.append(f"{path}: updated must be a valid ISO 8601 timestamp with timezone")
               if fields.get("human_reviewed")=="false" and (fields.get("reviewer")!="null" or fields.get("review_date")!="null"):
                   errors.append(f"{path}: unreviewed documents must have null reviewer and review_date")
               return fields,ver,text[end+5:]
 
           for path in paths:
-              old=parse(read(base,path),path) if read(base,path) is not None else None
+              old_text=read(base,path)
+              old=parse(old_text,path) if old_text is not None else None
               new=parse(read(head,path),path)
               if not new: continue
               nf,nv,body=new
