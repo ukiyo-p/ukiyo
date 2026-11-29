@@ -1,1 +1,6 @@
-//! Storage placement scaffold.
+//! Deterministic, advisory placement planning.
+use storage_model::{StorageResource,ResourceId,StorageClass,ResourceHealth}; use storage_policy::StoragePolicy;
+#[derive(Clone,Debug,Eq,PartialEq)] pub struct PlacementRequest { pub blob_size_bytes:u64,pub existing_resource_ids:Vec<ResourceId>,pub target_replica_count:usize }
+#[derive(Clone,Debug,Eq,PartialEq)] pub struct PlacementCandidate { pub resource:ResourceId,pub reason:String }
+#[derive(Clone,Debug,Eq,PartialEq)] pub struct PlacementPlan { pub selected:Vec<PlacementCandidate>,pub rejected:Vec<(ResourceId,String)>,pub satisfied:bool }
+pub fn plan(_policy:&StoragePolicy,req:&PlacementRequest,resources:&[StorageResource])->PlacementPlan {let mut c=Vec::new();let mut rejected=Vec::new();for r in resources {let why=if req.existing_resource_ids.contains(&r.id){Some("already holds replica")}else if r.class==StorageClass::Ephemeral{Some("ephemeral resource excluded")}else if r.health!=ResourceHealth::Online{Some("resource not online")}else if r.free_bytes().is_some_and(|f|f<req.blob_size_bytes){Some("insufficient known capacity")}else{None};if let Some(w)=why{rejected.push((r.id.clone(),w.into()))}else{c.push(PlacementCandidate{resource:r.id.clone(),reason:"eligible; domain constraints not yet optimized".into()})}}c.sort_by(|a,b|a.resource.0.cmp(&b.resource.0);let take=req.target_replica_count.saturating_sub(req.existing_resource_ids.len());let selected=c.into_iter().take(take).collect::<Vec<_>>();PlacementPlan{satisfied:selected.len()>=take,rejected,selected}}
