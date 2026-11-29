@@ -41,7 +41,7 @@ jobs:
           base, head = os.environ["PR_BASE"], os.environ["PR_HEAD"]
           review_date = datetime.fromisoformat(os.environ["MERGED_AT"].replace("Z","+00:00")).date().isoformat()
           paths=subprocess.check_output(["git","diff","--name-only","--diff-filter=ACMR",base,head],text=True).splitlines()
-          paths=[p for p in paths if p.startswith("docs/") and p.endswith(".md")]
+          paths=[p for p in paths if p.startswith("docs/") and p.endswith(".md") and p != "docs/OKF.md"]
 
           def frontmatter(path):
               text=open(path,encoding="utf-8").read()
