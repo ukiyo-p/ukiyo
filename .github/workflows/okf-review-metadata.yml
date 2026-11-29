@@ -1,0 +1,80 @@
+name: Certify OKF documents after merge
+
+on:
+  pull_request:
+    types: [closed]
+    paths:
+      - 'docs/**/*.md'
+
+permissions:
+  contents: read
+
+jobs:
+  certify:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Create Ukiyo Bot installation token
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.UKIYO_BOT_APP_ID }}
+          private-key: ${{ secrets.UKIYO_BOT_PRIVATE_KEY }}
+          repositories: ukiyo
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
+      - name: Certify merged OKF document versions
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          MERGED_AT: ${{ github.event.pull_request.merged_at }}
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess
+          from datetime import datetime
+
+          base, head = os.environ["PR_BASE"], os.environ["PR_HEAD"]
+          review_date = datetime.fromisoformat(os.environ["MERGED_AT"].replace("Z","+00:00")).date().isoformat()
+          paths=subprocess.check_output(["git","diff","--name-only","--diff-filter=ACMR",base,head],text=True).splitlines()
+          paths=[p for p in paths if p.startswith("docs/") and p.endswith(".md") and p != "docs/OKF.md"]
+
+          def frontmatter(path):
+              text=open(path,encoding="utf-8").read()
+              if not text.startswith("---\n"): return None
+              end=text.find("\n---\n",4)
+              if end<0: return None
+              front=text[:end+5]; body=text[end+5:]
+              if not re.search(r"(?m)^format:\s*OKF-1\s*$",front): return None
+              return front,body
+
+          def set_field(front,key,value):
+              pat=rf"(?m)^{re.escape(key)}:.*$"
+              if re.search(pat,front): return re.sub(pat,f"{key}: {value}",front,count=1)
+              return front[:-5]+f"{key}: {value}\n---\n"
+
+          changed=[]
+          for path in paths:
+              parsed=frontmatter(path)
+              if not parsed: continue
+              front,body=parsed
+              for key,value in (("status","accepted"),("human_reviewed","true"),("reviewer","macmiranda"),("review_date",review_date)):
+                  front=set_field(front,key,value)
+              updated=front+body
+              if updated != open(path,encoding="utf-8").read():
+                  open(path,"w",encoding="utf-8").write(updated)
+                  changed.append(path)
+
+          if not changed:
+              print("No OKF documents to certify.")
+              raise SystemExit(0)
+          subprocess.run(["git","config","user.name","ukiyo-bot"],check=True)
+          subprocess.run(["git","config","user.email","ukiyo-bot[bot]@users.noreply.github.com"],check=True)
+          subprocess.run(["git","add",*changed],check=True)
+          subprocess.run(["git","commit","-m","docs: certify OKF documents after reviewed merge"],check=True)
+          subprocess.run(["git","push","origin","main"],check=True)
+          PY

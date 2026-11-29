@@ -1,7 +1,6 @@
 [package]
-name = "storage_model"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-
+name="storage_model"
+version.workspace=true
+edition.workspace=true
+license.workspace=true
 [dependencies]
