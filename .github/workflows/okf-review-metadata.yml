@@ -1,0 +1,87 @@
+name: Update OKF review metadata
+
+on:
+  pull_request:
+    types: [closed]
+    paths:
+      - 'docs/**/*.md'
+
+permissions:
+  contents: write
+
+jobs:
+  mark-reviewed:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Mark changed OKF documents as reviewed
+        env:
+          MERGED_BY: ${{ github.event.pull_request.merged_by.login }}
+          MERGED_AT: ${{ github.event.pull_request.merged_at }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess
+          from datetime import datetime
+
+          reviewer = os.environ["MERGED_BY"]
+          merged_at = os.environ["MERGED_AT"]
+          review_date = datetime.fromisoformat(merged_at.replace("Z", "+00:00")).date().isoformat()
+          base = os.environ["PR_BASE"]
+          head = os.environ["PR_HEAD"]
+
+          changed = subprocess.check_output(
+              ["git", "diff", "--name-only", "--diff-filter=ACMR", base, head],
+              text=True
+          ).splitlines()
+
+          candidates = [p for p in changed if p.startswith("docs/") and p.endswith(".md")]
+          updated = []
+
+          for path in candidates:
+              if not os.path.isfile(path):
+                  continue
+              text = open(path, encoding="utf-8").read()
+              if not text.startswith("---\n"):
+                  continue
+              end = text.find("\n---\n", 4)
+              if end < 0:
+                  continue
+              front = text[:end+5]
+              body = text[end+5:]
+              if not re.search(r"(?m)^format:\s*OKF-1\s*$", front):
+                  continue
+
+              def set_field(front, key, value):
+                  pattern = rf"(?m)^{re.escape(key)}:\s*.*$"
+                  replacement = f"{key}: {value}"
+                  if re.search(pattern, front):
+                      return re.sub(pattern, replacement, front, count=1)
+                  return front[:-5] + replacement + "\n---\n"
+
+              front = set_field(front, "status", "accepted")
+              front = set_field(front, "human_reviewed", "true")
+              front = set_field(front, "reviewer", reviewer)
+              front = set_field(front, "review_date", review_date)
+              updated_text = front + body
+              if updated_text != text:
+                  open(path, "w", encoding="utf-8").write(updated_text)
+                  updated.append(path)
+
+          if not updated:
+              print("No OKF-1 documents found among changed documentation.")
+              raise SystemExit(0)
+
+          subprocess.run(["git", "config", "user.name", "github-actions[bot]"], check=True)
+          subprocess.run(["git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"], check=True)
+          subprocess.run(["git", "add", *updated], check=True)
+          subprocess.run(["git", "commit", "-m", "docs: mark merged OKF documents reviewed"], check=True)
+          subprocess.run(["git", "push", "origin", "main"], check=True)
+          print("Updated:", *updated, sep="\n- ")
+          PY
