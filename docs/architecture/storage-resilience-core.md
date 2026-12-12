@@ -37,6 +37,11 @@ Initial planner: deterministic greedy selection, stable ordering, reject candida
 ## Migration invariants
 Never retire source before destination read-back verification and policy re-evaluation. Jobs are journaled, idempotent and recoverable. Cleanup must be conservative.
 
+## Job journal foundation
+`storage_scheduler::JobJournal` stores versioned, newline-delimited job events in an append-only file. Each append is synchronized before it is reported successful; event IDs make retries idempotent, while reuse with different content is rejected. Reopening replays complete records in sequence and truncates a non-newline-terminated final record, which is treated as an interrupted append. Malformed complete records and invalid state transitions fail closed.
+
+This is a single-process persistence primitive, not a job executor or distributed coordination mechanism. Callers must persist a checkpoint at safe retry boundaries and make external side effects independently idempotent. Cross-process locking, operation-specific reconciliation, and end-to-end failure-injection coverage remain follow-up work.
+
 ## Implementation sequence
 1. Typed domain model and lifecycle validation.
 2. Policy deficit evaluation.
