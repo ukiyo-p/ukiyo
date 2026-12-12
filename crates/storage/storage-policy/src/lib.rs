@@ -1,7 +1,10 @@
 //! Pure validation and evaluation of storage durability policies.
 use std::collections::{BTreeMap, BTreeSet};
 
-use storage_model::{FailureDomainKind, ReplicaState, StorageClass, StorageSnapshot};
+use storage_model::{
+    AvailabilityStatus, FailureDomainKind, IntegrityStatus, ReplicaState, StorageClass,
+    StorageSnapshot, VerificationStatus,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StoragePolicy {
@@ -79,6 +82,9 @@ pub fn evaluate(
         .iter()
         .filter(|replica| {
             replica.state == ReplicaState::Verified
+                && replica.verification == VerificationStatus::Verified
+                && replica.integrity == IntegrityStatus::Healthy
+                && replica.availability == AvailabilityStatus::Available
                 && eligible_resource_ids.contains(&replica.resource)
         })
         .collect();
@@ -150,11 +156,12 @@ mod tests {
     use std::collections::BTreeSet;
 
     use storage_model::{
-        BlobId, FailureDomain, FailureDomainKind, Replica, ReplicaId, ReplicaState, ResourceHealth,
-        ResourceId, StorageClass, StorageResource, StorageSnapshot,
+        AvailabilityStatus, BlobId, FailureDomain, FailureDomainKind, IntegrityStatus, Replica,
+        ReplicaId, ReplicaState, ResourceHealth, ResourceId, StorageClass, StorageResource,
+        StorageSnapshot, VerificationStatus,
     };
 
-    use super::{evaluate, validate, PolicyError, PolicyStatus, StoragePolicy};
+    use super::{PolicyError, PolicyStatus, StoragePolicy, evaluate, validate};
 
     fn resource(id: &str, site: &str) -> StorageResource {
         StorageResource {
@@ -177,6 +184,9 @@ mod tests {
             blob: BlobId("blob".into()),
             resource: ResourceId(resource.into()),
             state: ReplicaState::Verified,
+            verification: VerificationStatus::Verified,
+            integrity: IntegrityStatus::Healthy,
+            availability: AvailabilityStatus::Available,
             verified_at_unix: Some(1),
             last_existence_check_unix: Some(1),
             last_read_unix: None,
@@ -230,6 +240,39 @@ mod tests {
         let report = evaluate(&policy(2), &snapshot).unwrap();
 
         assert_eq!(report.replica_deficit, 1);
+        assert_eq!(report.status, PolicyStatus::Deficit);
+    }
+
+    #[test]
+    fn failed_verification_and_unavailable_replicas_do_not_count() {
+        let mut failed = replica("failed", "one");
+        failed.verification = VerificationStatus::Failed;
+        let mut unavailable = replica("unavailable", "two");
+        unavailable.availability = AvailabilityStatus::Unavailable;
+        let snapshot = StorageSnapshot {
+            resources: vec![resource("one", "north"), resource("two", "south")],
+            replicas: vec![failed, unavailable],
+        };
+
+        let report = evaluate(&policy(1), &snapshot).unwrap();
+
+        assert_eq!(report.verified_replica_count, 0);
+        assert_eq!(report.replica_deficit, 1);
+        assert_eq!(report.status, PolicyStatus::Deficit);
+    }
+
+    #[test]
+    fn corrupt_replicas_do_not_count_toward_durability() {
+        let mut corrupt = replica("corrupt", "one");
+        corrupt.integrity = IntegrityStatus::Corrupt;
+        let snapshot = StorageSnapshot {
+            resources: vec![resource("one", "north")],
+            replicas: vec![corrupt],
+        };
+
+        let report = evaluate(&policy(1), &snapshot).unwrap();
+
+        assert_eq!(report.verified_replica_count, 0);
         assert_eq!(report.status, PolicyStatus::Deficit);
     }
 

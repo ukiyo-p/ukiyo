@@ -21,12 +21,12 @@ The core models resources and failure domains, evaluates resilience policy, and 
 - **Backend**: implementation of blob operations.
 - **Resource**: configured backend instance, with capacity, capabilities and failure-domain attributes.
 - **Failure domain**: a dimension where correlated failure may occur (device, enclosure, site, account, provider, region).
-- **Replica**: a copy of an immutable blob with lifecycle state and verification record.
+- **Replica**: a copy of an immutable blob with a lifecycle state plus independent verification, integrity and availability statuses.
 - **Policy**: minimum verified replicas, domain diversity, allowed resource/classes, and optional constraints.
 - **Planner**: deterministic function of policy, resources and current replica facts; no I/O.
 
 ## Replica accounting
-Only replicas in the Verified state count toward the policy's verified minimum. Verification is not a guarantee of current availability; availability and freshness remain separate facts. Ephemeral resources are excluded from durability candidates. Missing domain data is not treated as diversity.
+Only replicas whose lifecycle and verification statuses are Verified, whose integrity is Healthy, and whose availability is Available count toward the policy's verified minimum. Verification, integrity and availability are independent facts: a successful read-back does not establish current availability or rule out later corruption. Ephemeral resources are excluded from durability candidates. Missing domain data is not treated as diversity.
 
 ## Lifecycle
 Planned -> Writing -> Verifying -> Verified. Failure paths include Degraded, Unavailable and Quarantined; deletion passes DeletePending before Deleted. Transitions should be validated and recorded.
@@ -47,4 +47,3 @@ Never retire source before destination read-back verification and policy re-eval
 
 ## Risks / open questions
 Policy semantics and resource snapshots need evolution; this proposal intentionally avoids implementing cost optimization, erasure coding, provider-specific behavior, or distributed locking.
-
