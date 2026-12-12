@@ -9,7 +9,7 @@ author: AI-generated (ChatGPT)
 generator: OpenAI ChatGPT
 human_reviewed: true
 reviewer: macmiranda
-review_date: 2026-11-29
+review_date: 2026-12-12
 ---
 
 # Storage Resilience Core — Design Proposal
