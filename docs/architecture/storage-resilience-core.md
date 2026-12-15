@@ -2,14 +2,14 @@
 format: OKF-1
 id: ukiyo-storage-resilience-core
 version: 4
-status: proposed
+status: accepted
 created: 2026-11-29
-updated: 2026-12-13T12:07:49Z
+updated: 2026-12-13T00:38:31Z
 author: AI-generated (ChatGPT)
 generator: OpenAI ChatGPT
-human_reviewed: false
-reviewer: null
-review_date: null
+human_reviewed: true
+reviewer: macmiranda
+review_date: 2026-12-15
 ---
 
 # Storage Resilience Core — Design Proposal
@@ -36,6 +36,15 @@ Initial planner: deterministic greedy selection, stable ordering, reject candida
 
 ## Migration invariants
 Never retire source before destination read-back verification and policy re-evaluation. Jobs are journaled, idempotent and recoverable. Cleanup must be conservative.
+
+## Migration sequencing
+`storage_migration::MigrationJob` sequences one blob move as copy, read-back verify, commit, drain, retire. It is pure: an executor performs the side effects and reports a `StepOutcome`, so failure and interruption are testable without I/O. A reported failure aborts the job; a returned `MigrationError` means the step was refused before it changed anything, and the snapshot is left exactly as it was.
+
+Commit records the destination replica as Verified only after re-evaluating the policy with and without that replica: the placement must add exactly one counted replica, and neither the replica deficit nor the missing failure-domain kinds may regress. Replaying an interrupted commit is idempotent, because a destination already recorded as Verified is left as it stands instead of being rewritten with new observation times. Retirement requires the drain deadline to have passed and re-evaluates the policy against the snapshot without the source, so a destination that stopped counting — corrupt, unavailable, or on an excluded resource — blocks retirement and keeps the source intact. A source that is not itself fully verified cannot seed a copy.
+
+Checkpoints reuse `storage_scheduler::JobJournal` under `<job>:<step>` event IDs, with a separate `:begin` marker for a side effect that has started. `resume` folds those records back into a phase; a step started but never completed leaves the job in that phase, so the caller repeats work it cannot prove finished. The journal carries no timestamps, so a resumed drain has no deadline and refuses retirement until the orchestrator restores one.
+
+The executor that performs copies and read-backs, backend contracts, cross-job reconciliation, and budget or concurrency limits remain follow-up work.
 
 ## Job journal foundation
 `storage_scheduler::JobJournal` stores versioned, newline-delimited job events in an append-only file. Each append is synchronized before it is reported successful; event IDs make retries idempotent, while reuse with different content is rejected. Reopening replays complete records in sequence and truncates a non-newline-terminated final record, which is treated as an interrupted append. Malformed complete records and invalid state transitions fail closed.

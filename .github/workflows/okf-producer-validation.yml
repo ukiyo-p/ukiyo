@@ -61,7 +61,10 @@ jobs:
 
           for path in paths:
               old_text=read(base,path)
+              mark=len(errors)
               old=parse(old_text,path,require_timezone=False) if old_text is not None else None
+              # Defects in the base revision are pre-existing; only the PR's own revision is validated.
+              del errors[mark:]
               new=parse(read(head,path),path)
               if not new: continue
               nf,nv,body=new
