@@ -296,4 +296,55 @@ mod tests {
             vec![FailureDomainKind::Site, FailureDomainKind::Provider]
         );
     }
+
+    #[test]
+    fn a_verified_replica_on_an_ephemeral_resource_does_not_count() {
+        let mut cache = resource("cache", "north");
+        cache.class = StorageClass::Ephemeral;
+        let snapshot = StorageSnapshot {
+            resources: vec![cache, resource("one", "north")],
+            replicas: vec![replica("r1", "cache"), replica("r2", "one")],
+        };
+
+        let report = evaluate(&policy(1), &snapshot).unwrap();
+
+        assert_eq!(report.verified_replica_count, 1);
+        assert_eq!(
+            report.domain_counts,
+            vec![(FailureDomainKind::Site, 1)],
+            "the ephemeral copy must not contribute domain diversity either"
+        );
+    }
+
+    #[test]
+    fn an_all_ephemeral_inventory_is_unsatisfiable_not_compliant() {
+        let mut cache = resource("cache", "north");
+        cache.class = StorageClass::Ephemeral;
+        let snapshot = StorageSnapshot {
+            resources: vec![cache],
+            replicas: vec![replica("r1", "cache")],
+        };
+
+        let report = evaluate(&policy(1), &snapshot).unwrap();
+
+        assert_eq!(report.verified_replica_count, 0);
+        assert_eq!(report.replica_deficit, 1);
+        assert!(matches!(report.status, PolicyStatus::Unsatisfiable { .. }));
+    }
+
+    #[test]
+    fn losing_a_resource_raises_the_deficit_instead_of_relaxing_the_minimum() {
+        let mut lost = resource("two", "south");
+        lost.health = ResourceHealth::Offline;
+        let snapshot = StorageSnapshot {
+            resources: vec![resource("one", "north"), lost],
+            replicas: vec![replica("r1", "one"), replica("r2", "two")],
+        };
+
+        let report = evaluate(&policy(2), &snapshot).unwrap();
+
+        assert_eq!(report.verified_replica_count, 1);
+        assert_eq!(report.replica_deficit, 1);
+        assert!(matches!(report.status, PolicyStatus::Unsatisfiable { .. }));
+    }
 }
