@@ -51,6 +51,11 @@ The executor that performs copies and read-backs, backend contracts, cross-job r
 
 This is a single-process persistence primitive, not a job executor or distributed coordination mechanism. Callers must persist a checkpoint at safe retry boundaries and make external side effects independently idempotent. Cross-process locking, operation-specific reconciliation, and end-to-end failure-injection coverage remain follow-up work.
 
+## Backend contract
+`storage_backend::BlobBackend` is the entire adapter surface: `put`, `get`, `verify`, `sync`, `delete`, `list` and a `capabilities` declaration. Blobs are immutable, so `put` creates and reports `AlreadyExists` rather than overwriting. `verify` reads the payload back and returns Matched or Mismatched as a result, leaving errors for absent blobs and failed I/O, so corruption is recorded as `VerificationStatus::Failed` instead of surfacing as a failure. `delete` is idempotent so cleanup replays after an interrupted migration. `sync` is the durability barrier, and `capabilities().durable_reopen` states whether synced writes survive reopening the backend; callers must not count a replica as durable unless it does.
+
+`storage_contract` holds the conformance suite: one function per rule, parameterized by a backend factory, so an adapter is checked against the same observable behaviour without rewriting tests. It ships an in-memory reference backend that validates the suite itself. That reference is not the fault and latency simulator, which remains follow-up work, and the local filesystem adapter is still to be implemented against this contract.
+
 ## Implementation sequence
 1. Typed domain model and lifecycle validation.
 2. Policy deficit evaluation.

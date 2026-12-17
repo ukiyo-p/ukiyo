@@ -1,0 +1,9 @@
+[package]
+name = "storage_contract"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+storage_backend = { path = "../storage-backend" }
+storage_model = { path = "../storage-model" }
