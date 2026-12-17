@@ -1,9 +1,7 @@
 //! Deterministic, advisory placement planning.
 use std::collections::BTreeSet;
 
-use storage_model::{
-    FailureDomain, FailureDomainKind, ResourceHealth, ResourceId, StorageClass, StorageResource,
-};
+use storage_model::{FailureDomain, FailureDomainKind, ResourceId, StorageClass, StorageResource};
 use storage_policy::{PolicyError, StoragePolicy, validate};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -39,38 +37,22 @@ pub struct PlacementPlan {
     pub satisfied: bool,
 }
 
-/// Whether a resource may hold a replica that counts toward durability.
-fn durable(policy: &StoragePolicy, resource: &StorageResource) -> bool {
-    resource.eligible_for_durability()
-        && policy
-            .allowed_classes
-            .as_ref()
-            .is_none_or(|classes| classes.contains(&resource.class))
-}
-
-/// Why a resource cannot hold a new replica, or `None` when it is eligible.
-fn rejection_reason(
+/// Shared by existing replicas and new placement candidates.
+fn durability_rejection(
     policy: &StoragePolicy,
-    req: &PlacementRequest,
     resource: &StorageResource,
 ) -> Option<&'static str> {
-    if req.existing_resource_ids.contains(&resource.id) {
-        Some("already holds replica")
-    } else if resource.class == StorageClass::Ephemeral {
-        Some("ephemeral resource excluded")
-    } else if resource.health != ResourceHealth::Online {
-        Some("resource not online")
+    if !resource.eligible_for_durability() {
+        Some(match resource.class {
+            StorageClass::Ephemeral => "ephemeral resource excluded",
+            _ => "resource not online",
+        })
     } else if policy
         .allowed_classes
         .as_ref()
         .is_some_and(|classes| !classes.contains(&resource.class))
     {
         Some("class not allowed by policy")
-    } else if resource
-        .free_bytes()
-        .is_some_and(|free| free < req.blob_size_bytes)
-    {
-        Some("insufficient known capacity")
     } else {
         None
     }
@@ -102,6 +84,11 @@ fn domain_conflict(
 /// failure domain the policy requires to stay separate. Neither the request's
 /// target nor a scarce inventory can lower the policy's minimum. The plan is
 /// advisory and must be revalidated against fresh replica facts before execution.
+///
+/// Each rejection reports the first applicable reason. Existing replicas take
+/// precedence, followed by durability eligibility, allowed class and known
+/// capacity. Only candidates that pass these checks reach domain selection,
+/// where conflicts depend on the replicas already represented.
 pub fn plan(
     policy: &StoragePolicy,
     req: &PlacementRequest,
@@ -111,23 +98,29 @@ pub fn plan(
 
     let mut eligible = Vec::new();
     let mut rejected = Vec::new();
+    let mut represented = BTreeSet::new();
     for resource in resources {
-        match rejection_reason(policy, req, resource) {
-            Some(reason) => rejected.push((resource.id.clone(), reason.into())),
-            None => eligible.push(resource),
-        }
+        let exclusion = durability_rejection(policy, resource);
+        let reason = if req.existing_resource_ids.contains(&resource.id) {
+            // Existing replicas need no additional free space.
+            if exclusion.is_none() {
+                represented.extend(resource.domains.iter().cloned());
+            }
+            "already holds replica"
+        } else if let Some(reason) = exclusion {
+            reason
+        } else if resource
+            .free_bytes()
+            .is_some_and(|free| free < req.blob_size_bytes)
+        {
+            "insufficient known capacity"
+        } else {
+            eligible.push(resource);
+            continue;
+        };
+        rejected.push((resource.id.clone(), reason.into()));
     }
     eligible.sort_by(|a, b| a.id.0.cmp(&b.id.0));
-
-    // Domains already occupied by durable replicas, so a new replica is not
-    // planned beside them.
-    let mut represented: BTreeSet<FailureDomain> = resources
-        .iter()
-        .filter(|resource| {
-            req.existing_resource_ids.contains(&resource.id) && durable(policy, resource)
-        })
-        .flat_map(|resource| resource.domains.iter().cloned())
-        .collect();
 
     let required_replicas = req
         .target_replica_count
@@ -421,6 +414,47 @@ mod tests {
         assert_eq!(rejected(&plan, "offline"), Some("resource not online"));
         assert_eq!(rejected(&plan, "full"), Some("insufficient known capacity"));
         assert!(plan.satisfied);
+    }
+
+    #[test]
+    fn degraded_resources_neither_occupy_domains_nor_accept_new_replicas() {
+        let mut existing = online("existing", "north");
+        existing.health = ResourceHealth::Degraded;
+        let mut candidate = online("candidate", "south");
+        candidate.health = ResourceHealth::Degraded;
+        let mut req = request(2);
+        req.existing_resource_ids.push(existing.id.clone());
+
+        let plan = plan(
+            &policy(2),
+            &req,
+            &[existing, candidate, online("new", "north")],
+        )
+        .unwrap();
+
+        assert_eq!(rejected(&plan, "existing"), Some("already holds replica"));
+        assert_eq!(rejected(&plan, "candidate"), Some("resource not online"));
+        assert_eq!(selected(&plan), vec!["new"]);
+    }
+
+    #[test]
+    fn capacity_precedes_domain_conflicts_only_for_new_replicas() {
+        let mut existing = online("existing", "north");
+        existing.used_bytes = Some(100);
+        let mut full = online("full", "north");
+        full.used_bytes = Some(100);
+        let mut req = request(2);
+        req.existing_resource_ids.push(existing.id.clone());
+
+        let plan = plan(&policy(2), &req, &[existing, full, online("free", "north")]).unwrap();
+
+        assert_eq!(rejected(&plan, "existing"), Some("already holds replica"));
+        assert_eq!(rejected(&plan, "full"), Some("insufficient known capacity"));
+        assert_eq!(
+            rejected(&plan, "free"),
+            Some("failure domain Site=north already represented")
+        );
+        assert!(plan.selected.is_empty());
     }
 
     #[test]
