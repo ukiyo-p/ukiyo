@@ -160,11 +160,25 @@ impl LocalFsBackend {
     /// is what `durable_reopen` rests on, so the barrier is unix-only.
     #[cfg(unix)]
     fn sync_directory(path: &Path) -> io::Result<()> {
+        // Prevent path traversal attacks by rejecting paths containing '..'.
+        if path.components().any(|c| c == std::path::Component::ParentDir) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Invalid input: {}", path.display()),
+            ));
+        }
         File::open(path)?.sync_all()
     }
 
     #[cfg(not(unix))]
     fn sync_directory(_path: &Path) -> io::Result<()> {
+        // Prevent path traversal attacks by rejecting paths containing '..'.
+        if _path.components().any(|c| c == std::path::Component::ParentDir) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Invalid input: {}", _path.display()),
+            ));
+        }
         Ok(())
     }
 }
