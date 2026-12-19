@@ -9,3 +9,7 @@ storage_core = { path = "../storage-core" }
 storage_model = { path = "../storage-model" }
 storage_policy = { path = "../storage-policy" }
 storage_scheduler = { path = "../storage-scheduler" }
+
+[dev-dependencies]
+simulated = { path = "../adapters/simulated" }
+storage_backend = { path = "../storage-backend" }
