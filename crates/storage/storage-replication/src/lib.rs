@@ -32,9 +32,10 @@ pub struct ReplicationLimits {
 pub struct BlobPlacement {
     pub blob: BlobId,
     pub size_bytes: u64,
-    /// Resources offered for new replicas, in the order placement returned
-    /// them. Placement owns their eligibility; the planner only decides how
-    /// many of them the policy actually needs.
+    /// Resources offered for new replicas. The planner sorts them by resource
+    /// ID before selecting, so plan reproducibility does not depend on the
+    /// order placement returned them in. Placement owns their eligibility;
+    /// the planner only decides how many of them the policy actually needs.
     pub targets: Vec<ResourceId>,
 }
 
@@ -127,7 +128,11 @@ pub fn plan(
         }
 
         let mut simulated = held;
-        for target in &placement.targets {
+        // Sort targets by resource ID so plan reproducibility does not depend
+        // on the order placement returned them in.
+        let mut sorted_targets = placement.targets.clone();
+        sorted_targets.sort();
+        for target in &sorted_targets {
             if report.status == PolicyStatus::Compliant {
                 break;
             }
@@ -363,7 +368,7 @@ mod tests {
             .iter()
             .map(|job| job.resource.0.as_str())
             .collect();
-        assert_eq!(scheduled, vec!["two"]);
+        assert_eq!(scheduled, vec!["three"]);
         assert_eq!(plan.jobs[0].reason, "1 of 2 verified replicas");
         assert!(plan.deferred.is_empty());
         assert!(plan.unschedulable.is_empty());
@@ -399,7 +404,7 @@ mod tests {
             .iter()
             .map(|job| job.resource.0.as_str())
             .collect();
-        assert_eq!(scheduled, vec!["two", "three"]);
+        assert_eq!(scheduled, vec!["four", "three"]);
         assert!(plan.satisfied);
     }
 
@@ -568,7 +573,7 @@ mod tests {
 
         assert_eq!(plan.jobs.len(), 2);
         assert_eq!(plan.deferred.len(), 1);
-        assert_eq!(plan.deferred[0].0.resource, ResourceId("four".into()));
+        assert_eq!(plan.deferred[0].0.resource, ResourceId("two".into()));
         assert_eq!(plan.deferred[0].1, "concurrency limit of 2 jobs reached");
         assert!(!plan.satisfied);
     }
@@ -633,7 +638,7 @@ mod tests {
             .iter()
             .map(|job| (job.blob.0.as_str(), job.resource.0.as_str()))
             .collect();
-        assert_eq!(scheduled, vec![("a", "two"), ("b", "one")]);
+        assert_eq!(scheduled, vec![("a", "three"), ("b", "one")]);
     }
 
     #[test]
