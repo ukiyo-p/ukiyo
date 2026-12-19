@@ -70,6 +70,9 @@ pub fn derive_key_from_password(
     password: &[u8],
     salt: &[u8],
 ) -> Result<[u8; KEY_LEN], CryptoError> {
+    if salt.len() < 8 {
+        return Err(CryptoError::InvalidLength);
+    }
     let params = Params::new(
         ARGON2ID_M_COST,
         ARGON2ID_T_COST,
@@ -95,6 +98,9 @@ pub fn derive_subkey(
     info: &[u8],
     okm: &mut [u8],
 ) -> Result<(), CryptoError> {
+    if okm.len() > 255 * KEY_LEN {
+        return Err(CryptoError::InvalidLength);
+    }
     Hkdf::<Sha256>::new(Some(salt), ikm)
         .expand(info, okm)
         .map_err(|_| CryptoError::InvalidLength)
