@@ -139,12 +139,17 @@ pub fn seal(
 ///
 /// Any change to the ciphertext, the associated data, the key, or the nonce is
 /// reported as [`CryptoError::AuthenticationFailed`] and yields no plaintext.
+/// A ciphertext shorter than the Poly1305 tag is [`CryptoError::InvalidLength`]
+/// (it cannot be a well-formed seal output, so no authentication is attempted).
 pub fn open(
     key: &[u8; KEY_LEN],
     nonce: &[u8; NONCE_LEN],
     ciphertext: &[u8],
     associated_data: &[u8],
 ) -> Result<Vec<u8>, CryptoError> {
+    if ciphertext.len() < TAG_LEN {
+        return Err(CryptoError::InvalidLength);
+    }
     let cipher = XChaCha20Poly1305::new_from_slice(key).map_err(|_| CryptoError::InvalidKey)?;
     cipher
         .decrypt(
@@ -262,6 +267,21 @@ mod tests {
         assert_eq!(
             open(&key, &nonce, &ciphertext, b"aad"),
             Err(CryptoError::AuthenticationFailed)
+        );
+    }
+
+    #[test]
+    fn a_truncated_ciphertext_is_a_length_error() {
+        let key = [7u8; KEY_LEN];
+        let nonce = generate_nonce();
+
+        assert_eq!(
+            open(&key, &nonce, &[], b"aad"),
+            Err(CryptoError::InvalidLength)
+        );
+        assert_eq!(
+            open(&key, &nonce, &[0u8; TAG_LEN - 1], b"aad"),
+            Err(CryptoError::InvalidLength)
         );
     }
 
