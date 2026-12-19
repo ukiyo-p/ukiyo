@@ -2,14 +2,14 @@
 format: OKF-1
 id: ukiyo-threat-model
 version: 1
-status: proposed
+status: accepted
 created: 2026-11-29
 updated: 2026-12-19T14:42:10Z
 author: AI-generated (Aeon agent)
 generator: Aeon feature skill (Qwen Code harness)
-human_reviewed: false
-reviewer: null
-review_date: null
+human_reviewed: true
+reviewer: macmiranda
+review_date: 2026-12-19
 ---
 
 # Initial Threat Model
