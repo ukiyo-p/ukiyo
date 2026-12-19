@@ -83,11 +83,12 @@ impl From<PolicyError> for PlanError {
 ///
 /// Only replicas that are Verified, healthy and available on a durable resource
 /// count toward the deficit (REQ-STO-002); a pending, corrupt or unavailable
-/// copy never cancels work. Offered targets are taken in order until a copy on
-/// that target would make the blob compliant, so a plan never schedules a copy
-/// the policy does not need, and a deficit no target can close stays visible
-/// instead of being absorbed. Limits are applied last, in the same order the
-/// work was recognized.
+/// copy never cancels work. Offered targets are taken in order and a copy is
+/// scheduled on one only while it closes a requirement the policy leaves unmet
+/// (a verified-count deficit or an unrepresented failure-domain kind), so a
+/// plan never schedules a copy the policy does not need, and a deficit no
+/// target can close stays visible instead of being absorbed. Limits are applied
+/// last, in the same order the work was recognized.
 pub fn plan(
     policy: &StoragePolicy,
     limits: &ReplicationLimits,
@@ -138,9 +139,11 @@ pub fn plan(
             }
             simulated.push(planned_replica(blob, target, placement.size_bytes));
             let next = report_for(policy, &snapshot.resources, &simulated)?;
-            if next.verified_replica_count == report.verified_replica_count {
-                // The target cannot hold a replica that counts toward policy,
-                // so copying to it would not be work.
+            if !closes_requirement(&report, &next) {
+                // The copy would leave every requirement exactly as unmet as it
+                // was — the target cannot hold a counting replica at all, or it
+                // raises the verified count while the only gap left is a
+                // failure-domain kind it does not carry.
                 simulated.pop();
                 continue;
             }
@@ -211,6 +214,19 @@ fn report_for(
             replicas: replicas.to_vec(),
         },
     )
+}
+
+/// Whether a simulated copy closes a requirement the policy leaves unmet: the
+/// verified-count deficit shrinks, or a failure-domain kind that was
+/// unrepresented is represented now.
+///
+/// Raising the verified count alone is not progress — with an unrepresented
+/// domain kind as the only gap, a copy to a resource that does not carry it
+/// leaves every requirement exactly where it was and would waste a job and its
+/// bytes of the budget.
+fn closes_requirement(before: &PolicyReport, after: &PolicyReport) -> bool {
+    after.replica_deficit < before.replica_deficit
+        || after.missing_domain_kinds.len() < before.missing_domain_kinds.len()
 }
 
 /// The requirements a report leaves unmet, named rather than reduced to a
@@ -484,6 +500,80 @@ mod tests {
             "unrepresented failure-domain kinds: Provider"
         );
         assert!(plan.satisfied);
+    }
+
+    #[test]
+    fn a_target_that_closes_no_requirement_is_not_scheduled() {
+        let mut required = policy(1);
+        required
+            .required_domain_kinds
+            .push(FailureDomainKind::Provider);
+        let snapshot = snapshot(
+            vec![
+                resource("one", [site("north")]),
+                resource("two", [site("south")]),
+                resource("three", [site("east"), provider("b2")]),
+            ],
+            vec![replica("r1", "a", "one")],
+        );
+
+        let plan = plan(
+            &required,
+            &limits(10, u64::MAX),
+            &[placement("a", &["two", "three"])],
+            &snapshot,
+        )
+        .unwrap();
+
+        // "two" sorts first and raises the verified count from 1 to 2, but it
+        // closes nothing: the only unmet requirement is the Provider domain
+        // kind, which only "three" carries.
+        let scheduled: Vec<_> = plan
+            .jobs
+            .iter()
+            .map(|job| job.resource.0.as_str())
+            .collect();
+        assert_eq!(scheduled, vec!["three"]);
+        assert_eq!(
+            plan.jobs[0].reason,
+            "unrepresented failure-domain kinds: Provider"
+        );
+        assert!(plan.unschedulable.is_empty());
+        assert!(plan.satisfied);
+    }
+
+    #[test]
+    fn a_target_that_closes_no_requirement_leaves_the_gap_visible() {
+        let mut required = policy(1);
+        required
+            .required_domain_kinds
+            .push(FailureDomainKind::Provider);
+        let snapshot = snapshot(
+            vec![
+                resource("one", [site("north")]),
+                resource("two", [site("south")]),
+                resource("three", [site("east"), provider("b2")]),
+            ],
+            vec![replica("r1", "a", "one")],
+        );
+
+        let plan = plan(
+            &required,
+            &limits(10, u64::MAX),
+            &[placement("a", &["two"])],
+            &snapshot,
+        )
+        .unwrap();
+
+        assert!(plan.jobs.is_empty());
+        assert_eq!(
+            plan.unschedulable,
+            vec![(
+                BlobId("a".into()),
+                "unrepresented failure-domain kinds: Provider".into()
+            )]
+        );
+        assert!(!plan.satisfied);
     }
 
     #[test]
