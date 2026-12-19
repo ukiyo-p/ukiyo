@@ -107,3 +107,57 @@ impl StorageResource {
         self.health == ResourceHealth::Online && self.class != StorageClass::Ephemeral
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::{ResourceHealth, ResourceId, StorageClass, StorageResource};
+    use std::collections::BTreeSet;
+    fn resource() -> StorageResource {
+        StorageResource {
+            id: ResourceId("one".into()),
+            class: StorageClass::Warm,
+            health: ResourceHealth::Online,
+            capacity_bytes: Some(100),
+            used_bytes: Some(0),
+            domains: BTreeSet::new(),
+            capabilities: BTreeSet::new(),
+        }
+    }
+    #[test]
+    fn ephemeral_resources_are_excluded_from_durability() {
+        let mut cache = resource();
+        cache.class = StorageClass::Ephemeral;
+        assert!(!cache.eligible_for_durability());
+    }
+    #[test]
+    fn every_durable_class_stays_eligible_while_online() {
+        for class in [
+            StorageClass::Hot,
+            StorageClass::Warm,
+            StorageClass::Cold,
+            StorageClass::Archive,
+        ] {
+            let mut candidate = resource();
+            candidate.class = class.clone();
+            assert!(
+                candidate.eligible_for_durability(),
+                "{class:?} must count toward durability"
+            );
+        }
+    }
+    #[test]
+    fn a_resource_that_is_not_online_stops_being_eligible() {
+        for health in [
+            ResourceHealth::Degraded,
+            ResourceHealth::Offline,
+            ResourceHealth::Draining,
+            ResourceHealth::Disabled,
+        ] {
+            let mut lost = resource();
+            lost.health = health.clone();
+            assert!(
+                !lost.eligible_for_durability(),
+                "{health:?} must be excluded from durability"
+            );
+        }
+    }
+}
