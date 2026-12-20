@@ -58,7 +58,6 @@ cargo fmt --all --check
 cargo test --workspace
 ```
 
-There is no Rust CI workflow in this repository yet, so the suite runs only when
-a contributor runs it locally. Adding `.github/workflows/cargo-test.yml` with the
-two commands above, on `pull_request` and on `push` to `main`, is what makes a
-new adapter's conformance tests required before merge.
+`.github/workflows/cargo-test.yml` runs both commands on every pull request and
+on pushes to `main`, so the suite — including each adapter's
+`tests/conformance.rs` — is required before merge.
