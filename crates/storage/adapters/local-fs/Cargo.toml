@@ -10,3 +10,6 @@ storage_model = { path = "../../storage-model" }
 
 [dev-dependencies]
 storage_contract = { path = "../../storage-contract" }
+storage_core = { path = "../../storage-core" }
+storage_placement = { path = "../../storage-placement" }
+storage_policy = { path = "../../storage-policy" }
