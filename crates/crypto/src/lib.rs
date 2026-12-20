@@ -6,12 +6,14 @@
 //! XChaCha20-Poly1305, Ed25519, X25519 and SHA-256. Keys are byte arrays rather
 //! than the underlying crates' types so the interface stays stable when an
 //! implementation is replaced.
+use std::fmt;
+
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::XChaCha20Poly1305;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload, generic_array::GenericArray};
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
-use rand_core::{OsRng, RngCore};
+use rand_core::{CryptoRng, OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use signature::Signer;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -44,6 +46,8 @@ pub enum CryptoError {
     InvalidLength,
     /// The peer's public key contributes no entropy, so it yields no secret.
     NonContributoryKeyAgreement,
+    /// The randomness source could not supply bytes, so no key was generated.
+    RandomnessUnavailable,
 }
 
 /// Cryptographically secure random bytes from the operating system.
@@ -61,6 +65,88 @@ pub fn generate_nonce() -> [u8; NONCE_LEN] {
 /// A fresh Argon2id salt.
 pub fn generate_salt() -> [u8; SALT_LEN] {
     random_bytes()
+}
+
+/// A per-object data encryption key: [`KEY_LEN`] bytes, used directly as an
+/// XChaCha20-Poly1305 key.
+///
+/// This is the generation contract the PRD's Security section requires
+/// ("per-object random DEKs"), and the tests in this module pin each rule:
+///
+/// - **One key per object, and a new one per revision.** A DEK is never shared
+///   between two objects and never reused when an object is re-encrypted.
+/// - **Randomness only, never derivation.** A DEK comes from the operating
+///   system source behind [`random_bytes`]. It is not derived from a password,
+///   an account key, an album key or another DEK, because
+///   `security-architecture.md` requires fresh keys to be generated
+///   independently: a derivation path would let whoever holds the parent
+///   recover every key below it.
+/// - **No caller input.** [`generate`](Self::generate) takes no argument, so
+///   there is no seed to supply, nothing to replay, and no way to ask for a
+///   particular key. The bytes are readable through
+///   [`expose_secret`](Self::expose_secret) and cannot be written back.
+/// - **Fails closed.** When the randomness source cannot fill a key, generation
+///   reports [`CryptoError::RandomnessUnavailable`] and no key exists. A
+///   partially filled or all-zero buffer is never handed out as a DEK.
+///
+/// Unlike [`random_bytes`], generation reports a source failure instead of
+/// panicking: a client that cannot make a key has to refuse the upload it was
+/// about to encrypt, not abort.
+///
+/// **Integration point for client-side wrapping (#17).** Wrapping consumes a
+/// generated DEK — it seals the bytes from
+/// [`expose_secret`](Self::expose_secret) under a vault or album key and stores
+/// the resulting envelope — and never produces key material of its own. Sealing
+/// an object passes the DEK to [`seal`] with a fresh [`generate_nonce`] per
+/// object revision.
+///
+/// **Not guaranteed here.** Nothing sanitizes the bytes when a DEK is dropped,
+/// and reading them through [`expose_secret`](Self::expose_secret) copies them
+/// into the caller's memory as well. Zeroing key memory needs a zeroizing
+/// dependency this crate does not have.
+pub struct DataEncryptionKey {
+    bytes: [u8; KEY_LEN],
+}
+
+impl DataEncryptionKey {
+    /// A fresh DEK from the operating system's randomness source.
+    ///
+    /// Call this once per object, and again for every revision of it.
+    pub fn generate() -> Result<Self, CryptoError> {
+        Self::generate_from_source(&mut OsRng)
+    }
+
+    /// Fill a new key from `source`, or report that the source failed.
+    ///
+    /// Private, and bounded to [`CryptoRng`]: a generator a caller chose would
+    /// be the seed input the contract forbids, and a non-cryptographic one
+    /// would not produce a key.
+    fn generate_from_source<R>(source: &mut R) -> Result<Self, CryptoError>
+    where
+        R: RngCore + CryptoRng,
+    {
+        let mut bytes = [0u8; KEY_LEN];
+        source
+            .try_fill_bytes(&mut bytes)
+            .map_err(|_| CryptoError::RandomnessUnavailable)?;
+        Ok(Self { bytes })
+    }
+
+    /// The key bytes, for [`seal`] or for wrapping under a key-encryption key.
+    ///
+    /// Read-only by construction: no interface takes bytes back, so exposing
+    /// them cannot be used to install a chosen key.
+    pub fn expose_secret(&self) -> &[u8; KEY_LEN] {
+        &self.bytes
+    }
+}
+
+impl fmt::Debug for DataEncryptionKey {
+    /// Redacted on purpose. `Debug` is what a log line, a panic message and a
+    /// failed assertion print, and any of those would disclose the key.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("DataEncryptionKey(<redacted>)")
+    }
 }
 
 /// Derive a 256-bit key from a low-entropy password with Argon2id.
@@ -223,11 +309,14 @@ pub fn x25519_shared_secret(
 #[cfg(test)]
 mod tests {
     use super::{
-        CryptoError, KEY_LEN, NONCE_LEN, SIGNATURE_LEN, TAG_LEN, derive_key_from_password,
-        derive_subkey, ed25519_verifying_key, generate_ed25519_keypair, generate_nonce,
-        generate_salt, generate_x25519_keypair, open, seal, sha256, sign, verify,
+        CryptoError, DataEncryptionKey, KEY_LEN, NONCE_LEN, SIGNATURE_LEN, TAG_LEN,
+        derive_key_from_password, derive_subkey, ed25519_verifying_key, generate_ed25519_keypair,
+        generate_nonce, generate_salt, generate_x25519_keypair, open, seal, sha256, sign, verify,
         x25519_public_key, x25519_shared_secret,
     };
+    use rand_core::{CryptoRng, Error as RandomnessError, RngCore};
+    use std::collections::HashSet;
+    use std::num::NonZeroU32;
 
     fn hex(text: &str) -> Vec<u8> {
         (0..text.len())
@@ -425,5 +514,215 @@ mod tests {
             x25519_shared_secret(&our_secret, &[0u8; KEY_LEN]),
             Err(CryptoError::NonContributoryKeyAgreement)
         );
+    }
+
+    #[test]
+    fn a_batch_of_generated_keys_holds_no_duplicate_and_no_unfilled_key() {
+        const BATCH: usize = 10_000;
+        let mut generated = HashSet::new();
+
+        for _ in 0..BATCH {
+            let key = DataEncryptionKey::generate().unwrap();
+            assert!(
+                *key.expose_secret() != [0u8; KEY_LEN],
+                "an unfilled buffer was handed out as a DEK"
+            );
+            assert!(
+                generated.insert(*key.expose_secret()),
+                "the same DEK was generated twice"
+            );
+        }
+    }
+
+    /// A randomness source that writes `filled_before_failing` bytes and then
+    /// reports a failure, standing in for an exhausted or unavailable operating
+    /// system source.
+    struct FailingSource {
+        filled_before_failing: usize,
+    }
+
+    impl RngCore for FailingSource {
+        fn next_u32(&mut self) -> u32 {
+            unreachable!("a failing source supplies no bytes")
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            unreachable!("a failing source supplies no bytes")
+        }
+
+        fn fill_bytes(&mut self, _destination: &mut [u8]) {
+            unreachable!("a failing source reports the failure instead of panicking")
+        }
+
+        fn try_fill_bytes(&mut self, destination: &mut [u8]) -> Result<(), RandomnessError> {
+            let filled = self.filled_before_failing.min(destination.len());
+            destination[..filled].fill(0xAA);
+            // A code stands in for the operating system failure the real source
+            // reports: `RandomnessError::new` needs rand_core's `std` feature,
+            // which this crate does not enable.
+            Err(RandomnessError::from(NonZeroU32::MIN))
+        }
+    }
+
+    impl CryptoRng for FailingSource {}
+
+    #[test]
+    fn an_unavailable_randomness_source_produces_no_key() {
+        let mut source = FailingSource {
+            filled_before_failing: 0,
+        };
+
+        assert_eq!(
+            DataEncryptionKey::generate_from_source(&mut source).err(),
+            Some(CryptoError::RandomnessUnavailable)
+        );
+    }
+
+    #[test]
+    fn a_source_that_fails_partway_through_produces_no_key() {
+        let mut source = FailingSource {
+            filled_before_failing: KEY_LEN / 2,
+        };
+
+        assert_eq!(
+            DataEncryptionKey::generate_from_source(&mut source).err(),
+            Some(CryptoError::RandomnessUnavailable),
+            "a half-filled buffer must not become a DEK"
+        );
+    }
+
+    #[test]
+    fn a_generated_key_seals_and_opens_an_object() {
+        let key = DataEncryptionKey::generate().unwrap();
+        let nonce = generate_nonce();
+        let plaintext = b"one object, one key";
+
+        let ciphertext = seal(key.expose_secret(), &nonce, plaintext, b"object-1").unwrap();
+
+        assert_eq!(
+            open(key.expose_secret(), &nonce, &ciphertext, b"object-1").unwrap(),
+            plaintext
+        );
+    }
+
+    #[test]
+    fn re_encrypting_an_object_produces_a_key_that_cannot_read_the_previous_ciphertext() {
+        let nonce = generate_nonce();
+        let plaintext = b"the same object, revised";
+        let original = DataEncryptionKey::generate().unwrap();
+        let ciphertext = seal(original.expose_secret(), &nonce, plaintext, b"object-1").unwrap();
+
+        let replacement = DataEncryptionKey::generate().unwrap();
+
+        assert!(
+            replacement.expose_secret() != original.expose_secret(),
+            "re-encryption reused the DEK it replaced"
+        );
+        assert_eq!(
+            open(
+                replacement.expose_secret(),
+                &nonce,
+                &ciphertext,
+                b"object-1"
+            ),
+            Err(CryptoError::AuthenticationFailed)
+        );
+        assert_eq!(
+            open(original.expose_secret(), &nonce, &ciphertext, b"object-1").unwrap(),
+            plaintext
+        );
+    }
+
+    #[test]
+    fn debugging_a_key_does_not_disclose_its_bytes() {
+        let key = DataEncryptionKey::generate().unwrap();
+        let rendered = format!("{key:?}");
+
+        assert!(
+            !rendered.contains(&hex_of(key.expose_secret())),
+            "the debug rendering discloses the key: {rendered}"
+        );
+        assert!(
+            !rendered.contains(&format!("{:?}", key.expose_secret())),
+            "the debug rendering discloses the key bytes: {rendered}"
+        );
+    }
+
+    fn hex_of(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    /// Rust cannot assert the absence of an API at run time, so the "no way to
+    /// supply key bytes" half of the contract is pinned at the source instead:
+    /// generation takes no argument, the accessor hands out a shared reference,
+    /// and the field is private. A new constructor, a derivation helper, a seed
+    /// parameter or a mutable accessor fails here, which is the point — that is
+    /// a security decision for a human, not API growth that lands unnoticed.
+    #[test]
+    fn the_key_interface_offers_no_way_to_supply_or_derive_its_bytes() {
+        let source = include_str!("lib.rs");
+
+        assert_eq!(
+            public_signatures(source, "DataEncryptionKey"),
+            [
+                "pub fn expose_secret(&self) -> &[u8; KEY_LEN] {",
+                "pub fn generate() -> Result<Self, CryptoError> {"
+            ]
+        );
+        assert!(
+            !struct_fields(source, "DataEncryptionKey")
+                .iter()
+                .any(|field| field.starts_with("pub ")),
+            "a public field would let a caller build a key from chosen bytes"
+        );
+    }
+
+    /// The `pub fn` signature lines of the first inherent `impl` block for
+    /// `name`, sorted.
+    fn public_signatures(source: &str, name: &str) -> Vec<String> {
+        let mut signatures: Vec<String> = impl_block(source, name)
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("pub fn "))
+            .map(str::to_owned)
+            .collect();
+        signatures.sort();
+        signatures
+    }
+
+    /// The body of the first `impl <name> {` block in `source`.
+    fn impl_block(source: &str, name: &str) -> String {
+        let header = format!("impl {name} {{");
+        let start = source.find(&header).expect("an inherent impl block") + header.len();
+        let body = &source[start..];
+        let mut depth = 1usize;
+        let mut end = body.len();
+        for (index, character) in body.char_indices() {
+            match character {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                end = index;
+                break;
+            }
+        }
+        body[..end].to_owned()
+    }
+
+    /// The field declarations of `pub struct <name> { .. }`, one per line.
+    fn struct_fields(source: &str, name: &str) -> Vec<String> {
+        let header = format!("pub struct {name} {{");
+        let start = source.find(&header).expect("a struct definition") + header.len();
+        source[start..]
+            .split('}')
+            .next()
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect()
     }
 }
