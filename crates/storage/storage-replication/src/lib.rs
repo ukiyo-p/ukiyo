@@ -32,10 +32,11 @@ pub struct ReplicationLimits {
 pub struct BlobPlacement {
     pub blob: BlobId,
     pub size_bytes: u64,
-    /// Resources offered for new replicas. The planner sorts them by resource
-    /// ID before selecting, so plan reproducibility does not depend on the
-    /// order placement returned them in. Placement owns their eligibility;
-    /// the planner only decides how many of them the policy actually needs.
+    /// Resources offered for new replicas. The planner deduplicates them and
+    /// sorts them by resource ID before selecting, so plan reproducibility
+    /// does not depend on the order placement returned them in. Placement owns
+    /// their eligibility; the planner only decides how many of them the policy
+    /// actually needs.
     pub targets: Vec<ResourceId>,
 }
 
@@ -83,12 +84,15 @@ impl From<PolicyError> for PlanError {
 ///
 /// Only replicas that are Verified, healthy and available on a durable resource
 /// count toward the deficit (REQ-STO-002); a pending, corrupt or unavailable
-/// copy never cancels work. Offered targets are taken in order and a copy is
-/// scheduled on one only while it closes a requirement the policy leaves unmet
-/// (a verified-count deficit or an unrepresented failure-domain kind), so a
-/// plan never schedules a copy the policy does not need, and a deficit no
-/// target can close stays visible instead of being absorbed. Limits are applied
-/// last, in the same order the work was recognized.
+/// copy never cancels work. Offered targets are deduplicated and any target
+/// that already holds a counting replica is dropped, since a second copy there
+/// adds no location to recover from. The remaining targets are taken in order
+/// of how many unmet requirements a copy on them closes — the count deficit
+/// and any unrepresented failure-domain kind — with ties going to the lower
+/// resource ID, so one copy that closes both does not cost two jobs, and no
+/// copy is scheduled that closes nothing. A deficit no target can close stays
+/// visible instead of being absorbed. Limits are applied last, in the order
+/// the work was recognized.
 pub fn plan(
     policy: &StoragePolicy,
     limits: &ReplicationLimits,
@@ -129,30 +133,56 @@ pub fn plan(
         }
 
         let mut simulated = held;
-        // Sort targets by resource ID so plan reproducibility does not depend
-        // on the order placement returned them in.
-        let mut sorted_targets = placement.targets.clone();
-        sorted_targets.sort();
-        for target in &sorted_targets {
-            if report.status == PolicyStatus::Compliant {
+        // A target offered twice is one target, and a target that already holds
+        // a counting replica is not a new location for one: policy counts
+        // replicas rather than distinct resources, so a second copy there would
+        // raise the verified count while adding no durable place to recover
+        // from. Sorting keeps the choice independent of the order placement
+        // returned the targets in.
+        let mut candidates = placement.targets.clone();
+        candidates.sort();
+        candidates.dedup();
+        candidates
+            .retain(|target| !holds_counting_replica(&simulated, &snapshot.resources, target));
+        while report.status != PolicyStatus::Compliant {
+            // Take the target that closes the most unmet requirements, so a
+            // copy that closes only the count deficit does not consume a job and
+            // budget the policy does not need while a target that closes both
+            // the count deficit and an unrepresented failure-domain kind waits
+            // behind it. Ties go to the lower resource ID.
+            let mut best: Option<(usize, ResourceId, PolicyReport)> = None;
+            let mut viable = Vec::new();
+            for target in &candidates {
+                let mut trial = simulated.clone();
+                trial.push(planned_replica(blob, target, placement.size_bytes));
+                let next = report_for(policy, &snapshot.resources, &trial)?;
+                let closed = requirements_closed(&report, &next);
+                if closed == 0 {
+                    // The target cannot hold a counting replica at all, or it
+                    // raises the verified count while the only gap left is a
+                    // failure-domain kind it does not carry.
+                    continue;
+                }
+                viable.push(target.clone());
+                if best
+                    .as_ref()
+                    .is_none_or(|(best_closed, _, _)| closed > *best_closed)
+                {
+                    best = Some((closed, target.clone(), next));
+                }
+            }
+            candidates = viable;
+            let Some((_, target, next)) = best else {
                 break;
-            }
-            simulated.push(planned_replica(blob, target, placement.size_bytes));
-            let next = report_for(policy, &snapshot.resources, &simulated)?;
-            if !closes_requirement(&report, &next) {
-                // The copy would leave every requirement exactly as unmet as it
-                // was — the target cannot hold a counting replica at all, or it
-                // raises the verified count while the only gap left is a
-                // failure-domain kind it does not carry.
-                simulated.pop();
-                continue;
-            }
+            };
+            candidates.retain(|candidate| candidate != &target);
             needed.push(ReplicationJob {
                 blob: blob.clone(),
                 resource: target.clone(),
                 size_bytes: placement.size_bytes,
                 reason: unmet(policy, &report),
             });
+            simulated.push(planned_replica(blob, &target, placement.size_bytes));
             report = next;
         }
         if report.status != PolicyStatus::Compliant {
@@ -216,17 +246,52 @@ fn report_for(
     )
 }
 
-/// Whether a simulated copy closes a requirement the policy leaves unmet: the
-/// verified-count deficit shrinks, or a failure-domain kind that was
-/// unrepresented is represented now.
+/// Whether a replica already counts toward durability, by the same rule policy
+/// evaluates: verified, healthy, available, and on a resource that is online
+/// and not ephemeral.
+fn counts_toward_durability(replica: &Replica, resources: &[StorageResource]) -> bool {
+    replica.state == ReplicaState::Verified
+        && replica.verification == VerificationStatus::Verified
+        && replica.integrity == IntegrityStatus::Healthy
+        && replica.availability == AvailabilityStatus::Available
+        && resources
+            .iter()
+            .any(|resource| resource.id == replica.resource && resource.eligible_for_durability())
+}
+
+/// Whether the blob already holds a counting replica on this resource, which
+/// makes a new copy there no new location to recover from. A copy there that
+/// does not count (corrupt, unavailable, failed verification) leaves the
+/// resource offered, since replacing it is real work.
+fn holds_counting_replica(
+    replicas: &[Replica],
+    resources: &[StorageResource],
+    resource: &ResourceId,
+) -> bool {
+    replicas.iter().any(|replica| {
+        &replica.resource == resource && counts_toward_durability(replica, resources)
+    })
+}
+
+/// How many requirements a simulated copy closes: the verified-count deficit
+/// it shrinks, plus each failure-domain kind it represents that was missing
+/// before.
 ///
-/// Raising the verified count alone is not progress — with an unrepresented
-/// domain kind as the only gap, a copy to a resource that does not carry it
-/// leaves every requirement exactly where it was and would waste a job and its
-/// bytes of the budget.
-fn closes_requirement(before: &PolicyReport, after: &PolicyReport) -> bool {
-    after.replica_deficit < before.replica_deficit
-        || after.missing_domain_kinds.len() < before.missing_domain_kinds.len()
+/// Zero means the copy leaves every requirement exactly as unmet as it was —
+/// the target cannot hold a counting replica at all, or it raises the verified
+/// count while the only gap left is a failure-domain kind it does not carry.
+/// Raising the verified count alone is not progress, and a target that closes
+/// two requirements is worth more than one that closes a single requirement:
+/// taking the single one first can cost a second job, or a deferral, when one
+/// copy would have closed both.
+fn requirements_closed(before: &PolicyReport, after: &PolicyReport) -> usize {
+    let count = before.replica_deficit.saturating_sub(after.replica_deficit);
+    let kinds = before
+        .missing_domain_kinds
+        .iter()
+        .filter(|kind| !after.missing_domain_kinds.contains(kind))
+        .count();
+    count + kinds
 }
 
 /// The requirements a report leaves unmet, named rather than reduced to a
@@ -763,5 +828,149 @@ mod tests {
                 FailureDomainKind::Site
             )))
         );
+    }
+
+    #[test]
+    fn a_target_that_closes_two_requirements_is_taken_before_one_that_closes_one() {
+        let mut required = policy(2);
+        required
+            .required_domain_kinds
+            .push(FailureDomainKind::Provider);
+        let snapshot = snapshot(
+            vec![
+                resource("one", [site("north")]),
+                resource("two", [site("south")]),
+                resource("three", [site("east"), provider("p1")]),
+                resource("four", [site("west")]),
+            ],
+            vec![replica("r1", "a", "one")],
+        );
+
+        let plan = plan(
+            &required,
+            &limits(10, u64::MAX),
+            &[placement("a", &["four", "three"])],
+            &snapshot,
+        )
+        .unwrap();
+
+        // "four" sorts first and closes only the count deficit. "three" closes
+        // the count deficit and the Provider kind with the same single copy,
+        // so one job is enough and no target is left behind.
+        let scheduled: Vec<_> = plan
+            .jobs
+            .iter()
+            .map(|job| job.resource.0.as_str())
+            .collect();
+        assert_eq!(scheduled, vec!["three"]);
+        assert!(plan.deferred.is_empty());
+        assert!(plan.unschedulable.is_empty());
+        assert!(plan.satisfied);
+    }
+
+    #[test]
+    fn the_gap_closing_target_is_not_deferred_behind_a_weaker_host() {
+        let mut required = policy(2);
+        required
+            .required_domain_kinds
+            .push(FailureDomainKind::Provider);
+        let snapshot = snapshot(
+            vec![
+                resource("one", [site("north")]),
+                resource("two", [site("south")]),
+                resource("three", [site("east"), provider("p1")]),
+                resource("four", [site("west")]),
+            ],
+            vec![replica("r1", "a", "one")],
+        );
+
+        let plan = plan(
+            &required,
+            &limits(1, u64::MAX),
+            &[placement("a", &["four", "three"])],
+            &snapshot,
+        )
+        .unwrap();
+
+        // A concurrency limit of one has room for one copy, and the copy that
+        // makes the blob compliant is the one that gets it.
+        let scheduled: Vec<_> = plan
+            .jobs
+            .iter()
+            .map(|job| job.resource.0.as_str())
+            .collect();
+        assert_eq!(scheduled, vec!["three"]);
+        assert!(plan.deferred.is_empty());
+        assert!(plan.satisfied);
+    }
+
+    #[test]
+    fn targets_offered_twice_are_scheduled_once() {
+        let snapshot = snapshot(three_sites(), vec![replica("r1", "a", "one")]);
+
+        let plan = plan(
+            &policy(2),
+            &limits(10, u64::MAX),
+            &[placement("a", &["two", "two"])],
+            &snapshot,
+        )
+        .unwrap();
+
+        let scheduled: Vec<_> = plan
+            .jobs
+            .iter()
+            .map(|job| job.resource.0.as_str())
+            .collect();
+        assert_eq!(scheduled, vec!["two"]);
+        assert!(plan.satisfied);
+    }
+
+    #[test]
+    fn a_target_that_already_holds_a_counting_replica_is_not_scheduled() {
+        let snapshot = snapshot(three_sites(), vec![replica("r1", "a", "one")]);
+
+        let plan = plan(
+            &policy(2),
+            &limits(10, u64::MAX),
+            &[placement("a", &["one"])],
+            &snapshot,
+        )
+        .unwrap();
+
+        // A copy on "one" would raise the verified count to two while the blob
+        // still has a single place to recover from, so the plan reports the
+        // gap instead of claiming compliance.
+        assert!(plan.jobs.is_empty());
+        assert_eq!(
+            plan.unschedulable,
+            vec![(BlobId("a".into()), "1 of 2 verified replicas".into())]
+        );
+        assert!(!plan.satisfied);
+    }
+
+    #[test]
+    fn a_non_counting_replica_leaves_the_target_offered() {
+        let mut corrupt = replica("r2", "a", "two");
+        corrupt.integrity = IntegrityStatus::Corrupt;
+        let snapshot = snapshot(three_sites(), vec![replica("r1", "a", "one"), corrupt]);
+
+        let plan = plan(
+            &policy(2),
+            &limits(10, u64::MAX),
+            &[placement("a", &["two"])],
+            &snapshot,
+        )
+        .unwrap();
+
+        // Replacing a corrupt copy is real work: the target is still offered
+        // and the copy counts once it is verified.
+        let scheduled: Vec<_> = plan
+            .jobs
+            .iter()
+            .map(|job| job.resource.0.as_str())
+            .collect();
+        assert_eq!(scheduled, vec!["two"]);
+        assert!(plan.unschedulable.is_empty());
+        assert!(plan.satisfied);
     }
 }
