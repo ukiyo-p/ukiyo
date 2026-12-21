@@ -11,5 +11,6 @@ storage_policy = { path = "../storage-policy" }
 storage_scheduler = { path = "../storage-scheduler" }
 
 [dev-dependencies]
+local_fs = { path = "../adapters/local-fs" }
 simulated = { path = "../adapters/simulated" }
 storage_backend = { path = "../storage-backend" }
