@@ -169,7 +169,9 @@ mod tests {
         StorageSnapshot, VerificationStatus,
     };
 
-    use super::{PolicyError, PolicyStatus, StoragePolicy, evaluate, validate};
+    use super::{
+        PolicyError, PolicyStatus, StoragePolicy, counts_toward_durability, evaluate, validate,
+    };
 
     fn resource(id: &str, site: &str) -> StorageResource {
         StorageResource {
@@ -201,6 +203,27 @@ mod tests {
             last_write_unix: Some(1),
             size_bytes: 1,
         }
+    }
+
+    #[test]
+    fn only_a_verified_healthy_available_replica_counts_toward_durability() {
+        assert!(counts_toward_durability(&replica("r", "one")));
+
+        let mut quarantined = replica("r", "one");
+        quarantined.state = ReplicaState::Quarantined;
+        assert!(!counts_toward_durability(&quarantined));
+
+        let mut unverified = replica("r", "one");
+        unverified.verification = VerificationStatus::Pending;
+        assert!(!counts_toward_durability(&unverified));
+
+        let mut corrupt = replica("r", "one");
+        corrupt.integrity = IntegrityStatus::Corrupt;
+        assert!(!counts_toward_durability(&corrupt));
+
+        let mut unavailable = replica("r", "one");
+        unavailable.availability = AvailabilityStatus::Unavailable;
+        assert!(!counts_toward_durability(&unavailable));
     }
 
     fn policy(minimum_verified_replicas: usize) -> StoragePolicy {

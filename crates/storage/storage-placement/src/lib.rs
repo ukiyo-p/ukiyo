@@ -1,13 +1,19 @@
 //! Deterministic, advisory placement planning.
 use std::collections::BTreeSet;
 
-use storage_model::{FailureDomain, FailureDomainKind, ResourceId, StorageClass, StorageResource};
+use storage_model::{
+    FailureDomain, FailureDomainKind, Replica, ResourceId, StorageClass, StorageResource,
+};
 use storage_policy::{PolicyError, StoragePolicy, validate};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PlacementRequest {
     pub blob_size_bytes: u64,
-    pub existing_resource_ids: Vec<ResourceId>,
+    /// The blob's current replicas, with their observed state. A replica counts
+    /// toward the requirement only when [`storage_policy::counts_toward_durability`]
+    /// holds and its resource is durable and allowed, exactly as
+    /// [`storage_policy::evaluate`] counts it.
+    pub existing_replicas: Vec<Replica>,
     pub target_replica_count: usize,
 }
 
@@ -77,12 +83,42 @@ fn domain_conflict(
     })
 }
 
+/// The resources whose existing replica counts toward the policy.
+///
+/// One entry per distinct resource, so two copies on one resource are one
+/// replica. A replica counts only when it is verified, healthy and available
+/// ([`storage_policy::counts_toward_durability`]) on a resource the inventory lists as durable and
+/// allowed by the policy: the rule [`storage_policy::evaluate`] counts verified
+/// replicas by. Anything else (a corrupt, quarantined or unverified copy, one
+/// on an ephemeral, draining or offline resource, on a class the policy
+/// excludes, or on a resource the inventory no longer lists) must not reduce
+/// what still has to be placed, or the plan would report a satisfied
+/// requirement over a deficit the policy accounting shows.
+fn counted_existing<'a>(
+    policy: &StoragePolicy,
+    req: &'a PlacementRequest,
+    resources: &[StorageResource],
+) -> BTreeSet<&'a ResourceId> {
+    req.existing_replicas
+        .iter()
+        .filter(|replica| {
+            storage_policy::counts_toward_durability(replica)
+                && resources
+                    .iter()
+                    .find(|resource| resource.id == replica.resource)
+                    .is_some_and(|resource| durability_rejection(policy, resource).is_none())
+        })
+        .map(|replica| &replica.resource)
+        .collect()
+}
+
 /// Plan where new replicas of one blob should go.
 ///
 /// Selection is deterministic and greedy: eligible resources are ordered by id
 /// and taken in turn, skipping any that would co-locate a replica inside a
 /// failure domain the policy requires to stay separate. Neither the request's
-/// target nor a scarce inventory can lower the policy's minimum. The plan is
+/// target nor a scarce inventory can lower the policy's minimum, and neither
+/// can an existing replica that does not count toward durability. The plan is
 /// advisory and must be revalidated against fresh replica facts before execution.
 ///
 /// Each rejection reports the first applicable reason. Existing replicas take
@@ -96,14 +132,19 @@ pub fn plan(
 ) -> Result<PlacementPlan, PolicyError> {
     validate(policy)?;
 
+    let counted = counted_existing(policy, req, resources);
     let mut eligible = Vec::new();
     let mut rejected = Vec::new();
     let mut represented = BTreeSet::new();
     for resource in resources {
         let exclusion = durability_rejection(policy, resource);
-        let reason = if req.existing_resource_ids.contains(&resource.id) {
+        let reason = if req
+            .existing_replicas
+            .iter()
+            .any(|replica| replica.resource == resource.id)
+        {
             // Existing replicas need no additional free space.
-            if exclusion.is_none() {
+            if counted.contains(&resource.id) {
                 represented.extend(resource.domains.iter().cloned());
             }
             "already holds replica"
@@ -125,7 +166,7 @@ pub fn plan(
     let required_replicas = req
         .target_replica_count
         .max(policy.minimum_verified_replicas);
-    let to_place = required_replicas.saturating_sub(req.existing_resource_ids.len());
+    let to_place = required_replicas.saturating_sub(counted.len());
 
     let mut selected = Vec::new();
     for resource in eligible {
@@ -145,7 +186,7 @@ pub fn plan(
         }
     }
 
-    let planned = req.existing_resource_ids.len() + selected.len();
+    let planned = counted.len() + selected.len();
     let mut deficits = Vec::new();
     if planned < required_replicas {
         deficits.push(PlacementDeficit::InsufficientReplicas {
@@ -172,9 +213,11 @@ mod tests {
     use std::collections::BTreeSet;
 
     use storage_model::{
-        FailureDomain, FailureDomainKind, ResourceHealth, ResourceId, StorageClass, StorageResource,
+        AvailabilityStatus, BlobId, FailureDomain, FailureDomainKind, IntegrityStatus, Replica,
+        ReplicaId, ReplicaState, ResourceHealth, ResourceId, StorageClass, StorageResource,
+        StorageSnapshot, VerificationStatus,
     };
-    use storage_policy::{PolicyError, StoragePolicy};
+    use storage_policy::{PolicyError, PolicyStatus, StoragePolicy, evaluate};
 
     use super::{PlacementDeficit, PlacementPlan, PlacementRequest, plan};
 
@@ -204,7 +247,7 @@ mod tests {
     fn request(target_replica_count: usize) -> PlacementRequest {
         PlacementRequest {
             blob_size_bytes: 1,
-            existing_resource_ids: Vec::new(),
+            existing_replicas: Vec::new(),
             target_replica_count,
         }
     }
@@ -221,6 +264,46 @@ mod tests {
             .iter()
             .find(|(resource, _)| resource.0 == id)
             .map(|(_, reason)| reason.as_str())
+    }
+
+    fn replica_on(id: &str) -> Replica {
+        Replica {
+            id: ReplicaId(format!("replica-{id}")),
+            blob: BlobId("blob".into()),
+            resource: ResourceId(id.into()),
+            state: ReplicaState::Verified,
+            verification: VerificationStatus::Verified,
+            integrity: IntegrityStatus::Healthy,
+            availability: AvailabilityStatus::Available,
+            verified_at_unix: Some(1),
+            last_existence_check_unix: Some(1),
+            last_read_unix: None,
+            last_write_unix: Some(1),
+            size_bytes: 1,
+        }
+    }
+
+    fn replicas_on(ids: &[&str]) -> Vec<Replica> {
+        ids.iter().map(|id| replica_on(id)).collect()
+    }
+
+    /// The snapshot a plan produces once every copy it adds is verified; the
+    /// existing replicas are kept exactly as the request reported them.
+    fn after_execution(
+        req: &PlacementRequest,
+        resources: &[StorageResource],
+        plan: &PlacementPlan,
+    ) -> StorageSnapshot {
+        let mut replicas = req.existing_replicas.clone();
+        replicas.extend(
+            plan.selected
+                .iter()
+                .map(|candidate| replica_on(&candidate.resource.0)),
+        );
+        StorageSnapshot {
+            resources: resources.to_vec(),
+            replicas,
+        }
     }
 
     #[test]
@@ -307,20 +390,181 @@ mod tests {
         let mut ephemeral = online("ephemeral", "north");
         ephemeral.class = StorageClass::Ephemeral;
         let mut req = request(2);
-        req.existing_resource_ids = vec![ResourceId("ephemeral".into())];
+        req.existing_replicas = replicas_on(&["ephemeral"]);
         let resources = vec![ephemeral, online("one", "north")];
 
         let plan = plan(&policy(2), &req, &resources).unwrap();
 
         assert_eq!(selected(&plan), vec!["one"]);
+        assert_eq!(
+            plan.deficits,
+            vec![PlacementDeficit::InsufficientReplicas {
+                required: 2,
+                planned: 1
+            }],
+            "an ephemeral copy is not a durable replica, so the second is still owed"
+        );
+        assert!(!plan.satisfied);
+    }
+
+    #[test]
+    fn an_existing_replica_on_a_draining_resource_is_replaced_not_counted() {
+        let mut draining = online("draining", "north");
+        draining.health = ResourceHealth::Draining;
+        let mut req = request(2);
+        req.existing_replicas = replicas_on(&["draining"]);
+        let resources = vec![draining, online("two", "south"), online("three", "east")];
+
+        let plan = plan(&policy(2), &req, &resources).unwrap();
+
+        assert_eq!(selected(&plan), vec!["three", "two"]);
+        assert_eq!(rejected(&plan, "draining"), Some("already holds replica"));
         assert!(plan.deficits.is_empty());
         assert!(plan.satisfied);
     }
 
     #[test]
+    fn an_existing_replica_on_an_excluded_class_does_not_count() {
+        let mut cold_only = policy(1);
+        cold_only.allowed_classes = Some(vec![StorageClass::Cold]);
+        let mut cold = online("cold", "south");
+        cold.class = StorageClass::Cold;
+        let mut req = request(1);
+        req.existing_replicas = replicas_on(&["warm"]);
+
+        let plan = plan(&cold_only, &req, &[online("warm", "north"), cold]).unwrap();
+
+        assert_eq!(selected(&plan), vec!["cold"]);
+        assert_eq!(rejected(&plan, "warm"), Some("already holds replica"));
+        assert!(plan.satisfied);
+    }
+
+    #[test]
+    fn an_existing_replica_the_inventory_no_longer_lists_does_not_count() {
+        let mut req = request(2);
+        req.existing_replicas = replicas_on(&["gone"]);
+
+        let plan = plan(&policy(2), &req, &[online("one", "north")]).unwrap();
+
+        assert_eq!(selected(&plan), vec!["one"]);
+        assert_eq!(
+            plan.deficits,
+            vec![PlacementDeficit::InsufficientReplicas {
+                required: 2,
+                planned: 1
+            }]
+        );
+        assert!(!plan.satisfied);
+    }
+
+    #[test]
+    fn the_same_resource_listed_twice_counts_as_one_replica() {
+        let mut req = request(2);
+        req.existing_replicas = replicas_on(&["one", "one"]);
+        let resources = vec![online("one", "north"), online("two", "south")];
+
+        let plan = plan(&policy(2), &req, &resources).unwrap();
+
+        assert_eq!(selected(&plan), vec!["two"]);
+        assert!(plan.deficits.is_empty());
+        assert!(plan.satisfied);
+    }
+
+    /// A replica on the online resource `bad`, damaged by `damage`, plus one
+    /// online spare: the plan must still owe a second verified copy.
+    fn assert_damaged_replica_is_not_counted(damage: impl FnOnce(&mut Replica)) {
+        let mut damaged = replica_on("bad");
+        damage(&mut damaged);
+        let mut req = request(2);
+        req.existing_replicas = vec![damaged];
+        let resources = vec![online("bad", "north"), online("one", "south")];
+
+        let plan = plan(&policy(2), &req, &resources).unwrap();
+        let report = evaluate(&policy(2), &after_execution(&req, &resources, &plan)).unwrap();
+
+        assert_eq!(selected(&plan), vec!["one"]);
+        assert_eq!(
+            plan.deficits,
+            vec![PlacementDeficit::InsufficientReplicas {
+                required: 2,
+                planned: 1
+            }]
+        );
+        assert!(!plan.satisfied);
+        assert_eq!(
+            plan.satisfied,
+            report.status == PolicyStatus::Compliant,
+            "placement and policy accounting disagree"
+        );
+    }
+
+    #[test]
+    fn a_corrupt_replica_does_not_count() {
+        assert_damaged_replica_is_not_counted(|replica| {
+            replica.integrity = IntegrityStatus::Corrupt;
+        });
+    }
+
+    #[test]
+    fn a_quarantined_replica_does_not_count() {
+        assert_damaged_replica_is_not_counted(|replica| {
+            replica.state = ReplicaState::Quarantined;
+        });
+    }
+
+    #[test]
+    fn an_unverified_replica_does_not_count() {
+        assert_damaged_replica_is_not_counted(|replica| {
+            replica.state = ReplicaState::Verifying;
+            replica.verification = VerificationStatus::Pending;
+        });
+    }
+
+    #[test]
+    fn an_unavailable_replica_does_not_count() {
+        assert_damaged_replica_is_not_counted(|replica| {
+            replica.availability = AvailabilityStatus::Unavailable;
+        });
+    }
+
+    #[test]
+    fn a_non_counting_replica_does_not_occupy_its_failure_domain() {
+        let mut req = request(2);
+        let mut corrupt = replica_on("bad");
+        corrupt.integrity = IntegrityStatus::Corrupt;
+        req.existing_replicas = vec![corrupt];
+        let resources = vec![online("bad", "north"), online("one", "north")];
+
+        let plan = plan(&policy(2), &req, &resources).unwrap();
+
+        assert_eq!(selected(&plan), vec!["one"]);
+    }
+
+    #[test]
+    fn a_plan_and_the_policy_accounting_agree_on_durability() {
+        let mut cache = online("cache", "north");
+        cache.class = StorageClass::Ephemeral;
+        let mut req = request(2);
+        req.existing_replicas = replicas_on(&["cache"]);
+        let resources = vec![cache, online("one", "north")];
+
+        let plan = plan(&policy(2), &req, &resources).unwrap();
+        let report = evaluate(&policy(2), &after_execution(&req, &resources, &plan)).unwrap();
+
+        assert_eq!(
+            plan.satisfied,
+            report.status == PolicyStatus::Compliant,
+            "placement reported satisfied={} while the policy counted {} of 2 verified replicas",
+            plan.satisfied,
+            report.verified_replica_count
+        );
+        assert!(!plan.satisfied);
+    }
+
+    #[test]
     fn existing_durable_replicas_occupy_their_failure_domain() {
         let mut req = request(3);
-        req.existing_resource_ids = vec![ResourceId("one".into())];
+        req.existing_replicas = replicas_on(&["one"]);
         let resources = vec![
             online("one", "north"),
             online("two", "north"),
@@ -423,7 +667,7 @@ mod tests {
         let mut candidate = online("candidate", "south");
         candidate.health = ResourceHealth::Degraded;
         let mut req = request(2);
-        req.existing_resource_ids.push(existing.id.clone());
+        req.existing_replicas.push(replica_on(&existing.id.0));
 
         let plan = plan(
             &policy(2),
@@ -444,7 +688,7 @@ mod tests {
         let mut full = online("full", "north");
         full.used_bytes = Some(100);
         let mut req = request(2);
-        req.existing_resource_ids.push(existing.id.clone());
+        req.existing_replicas.push(replica_on(&existing.id.0));
 
         let plan = plan(&policy(2), &req, &[existing, full, online("free", "north")]).unwrap();
 
