@@ -788,6 +788,26 @@ mod tests {
     }
 
     #[test]
+    fn target_order_within_a_blob_does_not_change_the_plan() {
+        let snapshot = snapshot(three_sites(), vec![replica("r1", "a", "one")]);
+        let run = |targets: &[&str]| {
+            plan(
+                &policy(2),
+                &limits(10, u64::MAX),
+                &[placement("a", targets)],
+                &snapshot,
+            )
+            .unwrap()
+        };
+
+        let plan_forward = run(&["two", "three"]);
+        let plan_backward = run(&["three", "two"]);
+
+        assert_eq!(plan_forward, plan_backward);
+        assert_eq!(plan_forward.jobs[0].resource.0, "three");
+    }
+
+    #[test]
     fn offer_order_does_not_change_the_plan() {
         let mut resources = three_sites();
         let mut replicas = vec![replica("r1", "a", "one"), replica("r2", "b", "two")];
