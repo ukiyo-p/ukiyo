@@ -1,7 +1,7 @@
 //! Pure validation and evaluation of storage durability policies.
 use std::collections::{BTreeMap, BTreeSet};
 
-use storage_model::{FailureDomainKind, StorageClass, StorageSnapshot};
+use storage_model::{FailureDomainKind, Replica, StorageClass, StorageSnapshot};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StoragePolicy {
@@ -48,6 +48,21 @@ pub fn validate(policy: &StoragePolicy) -> Result<(), PolicyError> {
     Ok(())
 }
 
+/// Whether a replica's own facts make it count toward the verified minimum.
+///
+/// Resource eligibility is decided separately: a replica counts only when this
+/// holds *and* its resource is online, non-ephemeral and within the policy's
+/// allowed classes. Verification, integrity and availability are independent
+/// facts, so all four must agree before a copy is trusted.
+pub fn counts_toward_durability(replica: &Replica) -> bool {
+    use storage_model::{AvailabilityStatus, IntegrityStatus, ReplicaState, VerificationStatus};
+
+    replica.state == ReplicaState::Verified
+        && replica.verification == VerificationStatus::Verified
+        && replica.integrity == IntegrityStatus::Healthy
+        && replica.availability == AvailabilityStatus::Available
+}
+
 /// Evaluate verified replicas without relaxing any requirement.
 ///
 /// `Unsatisfiable` means the current eligible resource inventory cannot meet the
@@ -78,7 +93,7 @@ pub fn evaluate(
         .replicas
         .iter()
         .filter(|replica| {
-            replica.is_verified() && eligible_resource_ids.contains(&replica.resource)
+            counts_toward_durability(replica) && eligible_resource_ids.contains(&replica.resource)
         })
         .collect();
 
@@ -154,7 +169,9 @@ mod tests {
         StorageSnapshot, VerificationStatus,
     };
 
-    use super::{PolicyError, PolicyStatus, StoragePolicy, evaluate, validate};
+    use super::{
+        PolicyError, PolicyStatus, StoragePolicy, counts_toward_durability, evaluate, validate,
+    };
 
     fn resource(id: &str, site: &str) -> StorageResource {
         StorageResource {
@@ -186,6 +203,27 @@ mod tests {
             last_write_unix: Some(1),
             size_bytes: 1,
         }
+    }
+
+    #[test]
+    fn only_a_verified_healthy_available_replica_counts_toward_durability() {
+        assert!(counts_toward_durability(&replica("r", "one")));
+
+        let mut quarantined = replica("r", "one");
+        quarantined.state = ReplicaState::Quarantined;
+        assert!(!counts_toward_durability(&quarantined));
+
+        let mut unverified = replica("r", "one");
+        unverified.verification = VerificationStatus::Pending;
+        assert!(!counts_toward_durability(&unverified));
+
+        let mut corrupt = replica("r", "one");
+        corrupt.integrity = IntegrityStatus::Corrupt;
+        assert!(!counts_toward_durability(&corrupt));
+
+        let mut unavailable = replica("r", "one");
+        unavailable.availability = AvailabilityStatus::Unavailable;
+        assert!(!counts_toward_durability(&unavailable));
     }
 
     fn policy(minimum_verified_replicas: usize) -> StoragePolicy {

@@ -10,8 +10,9 @@ use storage_policy::{PolicyError, StoragePolicy, validate};
 pub struct PlacementRequest {
     pub blob_size_bytes: u64,
     /// The blob's current replicas, with their observed state. A replica counts
-    /// toward the requirement only when [`Replica::is_verified`] and its resource
-    /// is durable and allowed, exactly as [`storage_policy::evaluate`] counts it.
+    /// toward the requirement only when [`storage_policy::counts_toward_durability`]
+    /// holds and its resource is durable and allowed, exactly as
+    /// [`storage_policy::evaluate`] counts it.
     pub existing_replicas: Vec<Replica>,
     pub target_replica_count: usize,
 }
@@ -86,7 +87,7 @@ fn domain_conflict(
 ///
 /// One entry per distinct resource, so two copies on one resource are one
 /// replica. A replica counts only when it is verified, healthy and available
-/// ([`Replica::is_verified`]) on a resource the inventory lists as durable and
+/// ([`storage_policy::counts_toward_durability`]) on a resource the inventory lists as durable and
 /// allowed by the policy: the rule [`storage_policy::evaluate`] counts verified
 /// replicas by. Anything else (a corrupt, quarantined or unverified copy, one
 /// on an ephemeral, draining or offline resource, on a class the policy
@@ -101,7 +102,7 @@ fn counted_existing<'a>(
     req.existing_replicas
         .iter()
         .filter(|replica| {
-            replica.is_verified()
+            storage_policy::counts_toward_durability(replica)
                 && resources
                     .iter()
                     .find(|resource| resource.id == replica.resource)
