@@ -1,10 +1,7 @@
 //! Pure validation and evaluation of storage durability policies.
 use std::collections::{BTreeMap, BTreeSet};
 
-use storage_model::{
-    AvailabilityStatus, FailureDomainKind, IntegrityStatus, ReplicaState, StorageClass,
-    StorageSnapshot, VerificationStatus,
-};
+use storage_model::{FailureDomainKind, Replica, StorageClass, StorageSnapshot};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StoragePolicy {
@@ -51,6 +48,21 @@ pub fn validate(policy: &StoragePolicy) -> Result<(), PolicyError> {
     Ok(())
 }
 
+/// Whether a replica's own facts make it count toward the verified minimum.
+///
+/// Resource eligibility is decided separately: a replica counts only when this
+/// holds *and* its resource is online, non-ephemeral and within the policy's
+/// allowed classes. Verification, integrity and availability are independent
+/// facts, so all four must agree before a copy is trusted.
+pub fn counts_toward_durability(replica: &Replica) -> bool {
+    use storage_model::{AvailabilityStatus, IntegrityStatus, ReplicaState, VerificationStatus};
+
+    replica.state == ReplicaState::Verified
+        && replica.verification == VerificationStatus::Verified
+        && replica.integrity == IntegrityStatus::Healthy
+        && replica.availability == AvailabilityStatus::Available
+}
+
 /// Evaluate verified replicas without relaxing any requirement.
 ///
 /// `Unsatisfiable` means the current eligible resource inventory cannot meet the
@@ -81,11 +93,7 @@ pub fn evaluate(
         .replicas
         .iter()
         .filter(|replica| {
-            replica.state == ReplicaState::Verified
-                && replica.verification == VerificationStatus::Verified
-                && replica.integrity == IntegrityStatus::Healthy
-                && replica.availability == AvailabilityStatus::Available
-                && eligible_resource_ids.contains(&replica.resource)
+            counts_toward_durability(replica) && eligible_resource_ids.contains(&replica.resource)
         })
         .collect();
 
