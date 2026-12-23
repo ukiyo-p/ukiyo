@@ -185,6 +185,38 @@ pub fn delete_removes_and_replays(conformance: &Conformance<'_>) {
     );
 }
 
+/// A deleted blob leaves no trace: it drops out of `list`, and its identifier
+/// can be stored again. `list` is how reconciliation compares two backends, so a
+/// tombstone would be read as a copy that is still there. And cleanup is what an
+/// interrupted migration replays before it retries a copy, so an identifier that
+/// stayed refused as [`BackendError::AlreadyExists`] would make the retry
+/// impossible.
+pub fn delete_leaves_no_trace(conformance: &Conformance<'_>) {
+    let rule = "delete_leaves_no_trace";
+    let mut backend = (conformance.make)();
+    let kept = blob("trace-kept");
+    let gone = blob("trace-gone");
+    conformance.expect_ok(rule, backend.put(&kept, b"kept"));
+    conformance.expect_ok(rule, backend.put(&gone, b"gone"));
+    conformance.expect_ok(rule, backend.delete(&gone));
+    assert_eq!(
+        conformance.expect_ok(rule, backend.list()),
+        vec![StoredBlob {
+            blob: kept,
+            size_bytes: 4
+        }],
+        "{}: {rule} must drop a deleted blob from the listing, not keep a tombstone",
+        conformance.name
+    );
+    conformance.expect_ok(rule, backend.put(&gone, b"stored again"));
+    assert_eq!(
+        conformance.expect_ok(rule, backend.get(&gone)),
+        b"stored again".to_vec(),
+        "{}: {rule} must let a deleted identifier be stored again",
+        conformance.name
+    );
+}
+
 /// `list` reports every stored blob with its size, in ascending identifier
 /// order, so reconciliation can compare two backends deterministically.
 pub fn list_reports_sizes_in_ascending_order(conformance: &Conformance<'_>) {

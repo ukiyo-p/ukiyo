@@ -19,6 +19,7 @@ A failing test names the backend and the rule it broke.
 | `verify_compares_the_stored_payload` | A differing payload is `Mismatched`, not an error |
 | `synced_writes_survive_a_reopen` | A synced write is readable from a reopened backend |
 | `delete_removes_and_replays` | `delete` removes the blob and succeeds when it is already gone |
+| `delete_leaves_no_trace` | A deleted blob drops out of `list` and its identifier can be stored again |
 | `list_reports_sizes_in_ascending_order` | `list` reports every blob with its size, sorted by identifier |
 
 ## Adding a backend
