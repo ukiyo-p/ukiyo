@@ -73,8 +73,12 @@ pub fn generate_salt() -> [u8; SALT_LEN] {
 /// This is the generation contract the PRD's Security section requires
 /// ("per-object random DEKs"), and the tests in this module pin each rule:
 ///
-/// - **One key per object, and a new one per revision.** A DEK is never shared
-///   between two objects and never reused when an object is re-encrypted.
+/// - **One key per object, single use.** A DEK is never shared between two
+///   objects and never reused when an object is re-encrypted.
+///   [`seal_object`](Self::seal_object) takes the key by value, so using it a
+///   second time does not compile, and no public accessor returns the bytes, so
+///   they cannot be fed to [`seal`] for another object either. A new revision
+///   takes a new key from [`generate`](Self::generate).
 /// - **Randomness only, never derivation.** A DEK comes from the operating
 ///   system source behind [`random_bytes`]. It is not derived from a password,
 ///   an account key, an album key or another DEK, because
@@ -83,27 +87,25 @@ pub fn generate_salt() -> [u8; SALT_LEN] {
 ///   recover every key below it.
 /// - **No caller input.** [`generate`](Self::generate) takes no argument, so
 ///   there is no seed to supply, nothing to replay, and no way to ask for a
-///   particular key. The bytes are readable through
-///   [`expose_secret`](Self::expose_secret) and cannot be written back.
-/// - **Fails closed.** When the randomness source cannot fill a key, generation
-///   reports [`CryptoError::RandomnessUnavailable`] and no key exists. A
-///   partially filled or all-zero buffer is never handed out as a DEK.
+///   particular key. There is no constructor from bytes, and the type is
+///   neither `Clone` nor `Copy`.
+/// - **Fails closed.** When the randomness source cannot fill a key, or reports
+///   success with all-zero output, generation reports
+///   [`CryptoError::RandomnessUnavailable`] and no key exists. A partially
+///   filled or all-zero buffer is never handed out as a DEK.
 ///
 /// Unlike [`random_bytes`], generation reports a source failure instead of
 /// panicking: a client that cannot make a key has to refuse the upload it was
 /// about to encrypt, not abort.
 ///
-/// **Integration point for client-side wrapping (#17).** Wrapping consumes a
-/// generated DEK — it seals the bytes from
-/// [`expose_secret`](Self::expose_secret) under a vault or album key and stores
-/// the resulting envelope — and never produces key material of its own. Sealing
-/// an object passes the DEK to [`seal`] with a fresh [`generate_nonce`] per
-/// object revision.
+/// **Wrapping is deferred to #17.** Client-side key wrapping (a versioned
+/// envelope under a vault or album key) is not part of this type yet. Because
+/// [`seal_object`](Self::seal_object) consumes the key and returns only
+/// ciphertext, a DEK sealed through it cannot be wrapped until #17 lands and
+/// adds its own crate-internal path to the key bytes.
 ///
-/// **Not guaranteed here.** Nothing sanitizes the bytes when a DEK is dropped,
-/// and reading them through [`expose_secret`](Self::expose_secret) copies them
-/// into the caller's memory as well. Zeroing key memory needs a zeroizing
-/// dependency this crate does not have.
+/// **Not guaranteed here.** Nothing sanitizes the bytes when a DEK is dropped.
+/// Zeroing key memory needs a zeroizing dependency this crate does not have.
 pub struct DataEncryptionKey {
     bytes: [u8; KEY_LEN],
 }
@@ -138,11 +140,39 @@ impl DataEncryptionKey {
         Ok(Self { bytes })
     }
 
-    /// The key bytes, for [`seal`] or for wrapping under a key-encryption key.
+    /// Encrypt one object under this key, consuming it.
     ///
-    /// Read-only by construction: no interface takes bytes back, so exposing
-    /// them cannot be used to install a chosen key.
-    pub fn expose_secret(&self) -> &[u8; KEY_LEN] {
+    /// The key is taken by value, so a second object, or a second revision of
+    /// the same object, cannot be sealed with it: the compiler rejects any
+    /// further use. Generate a new key for each.
+    ///
+    /// Returns only the ciphertext, never key material. Use a fresh
+    /// [`generate_nonce`] per call; [`seal`] documents the output layout.
+    ///
+    /// ```compile_fail,E0382
+    /// use crypto::{generate_nonce, DataEncryptionKey};
+    ///
+    /// let key = DataEncryptionKey::generate().unwrap();
+    /// let nonce = generate_nonce();
+    /// let first = key.seal_object(&nonce, b"first object", b"object-1");
+    /// // `key` was moved by the call above: reuse does not compile.
+    /// let second = key.seal_object(&nonce, b"second object", b"object-2");
+    /// ```
+    pub fn seal_object(
+        self,
+        nonce: &[u8; NONCE_LEN],
+        plaintext: &[u8],
+        associated_data: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        seal(&self.bytes, nonce, plaintext, associated_data)
+    }
+
+    /// The key bytes, crate-private: no caller outside this crate can read a
+    /// DEK, so none can feed the same bytes to [`seal`] for several objects.
+    ///
+    /// Unused outside tests until #17 adds wrapping.
+    #[allow(dead_code)]
+    pub(crate) fn expose_secret(&self) -> &[u8; KEY_LEN] {
         &self.bytes
     }
 }
@@ -637,10 +667,11 @@ mod tests {
         let nonce = generate_nonce();
         let plaintext = b"one object, one key";
 
-        let ciphertext = seal(key.expose_secret(), &nonce, plaintext, b"object-1").unwrap();
+        let bytes = *key.expose_secret();
+        let ciphertext = key.seal_object(&nonce, plaintext, b"object-1").unwrap();
 
         assert_eq!(
-            open(key.expose_secret(), &nonce, &ciphertext, b"object-1").unwrap(),
+            open(&bytes, &nonce, &ciphertext, b"object-1").unwrap(),
             plaintext
         );
     }
@@ -650,12 +681,15 @@ mod tests {
         let nonce = generate_nonce();
         let plaintext = b"the same object, revised";
         let original = DataEncryptionKey::generate().unwrap();
-        let ciphertext = seal(original.expose_secret(), &nonce, plaintext, b"object-1").unwrap();
+        let original_bytes = *original.expose_secret();
+        let ciphertext = original
+            .seal_object(&nonce, plaintext, b"object-1")
+            .unwrap();
 
         let replacement = DataEncryptionKey::generate().unwrap();
 
         assert!(
-            replacement.expose_secret() != original.expose_secret(),
+            replacement.expose_secret() != &original_bytes,
             "re-encryption reused the DEK it replaced"
         );
         assert_eq!(
@@ -668,7 +702,7 @@ mod tests {
             Err(CryptoError::AuthenticationFailed)
         );
         assert_eq!(
-            open(original.expose_secret(), &nonce, &ciphertext, b"object-1").unwrap(),
+            open(&original_bytes, &nonce, &ciphertext, b"object-1").unwrap(),
             plaintext
         );
     }
@@ -713,7 +747,8 @@ mod tests {
     fn the_interface_scan_catches_each_way_of_supplying_key_bytes() {
         let allowed = "pub struct DataEncryptionKey {\n    bytes: [u8; KEY_LEN],\n}\n\
             impl DataEncryptionKey {\n    pub fn generate() -> Result<Self, CryptoError> {\n    }\n    \
-            pub fn expose_secret(&self) -> &[u8; KEY_LEN] {\n    }\n}\n\
+            pub fn seal_object(\n        self,\n    ) -> Result<Vec<u8>, CryptoError> {\n    }\n    \
+            pub(crate) fn expose_secret(&self) -> &[u8; KEY_LEN] {\n    }\n}\n\
             impl fmt::Debug for DataEncryptionKey {}\n";
         assert_eq!(key_interface_violations(allowed), Vec::<String>::new());
 
@@ -733,6 +768,7 @@ mod tests {
                 &format!("#[derive(PartialEq, Eq)]\n#[allow(dead_code)]\n{struct_header}"),
             ),
             allowed.replace("    bytes:", "    pub bytes:"),
+            allowed.replace("pub(crate) fn expose_secret", "pub fn expose_secret"),
         ];
         for source in hostile {
             assert!(
@@ -797,8 +833,8 @@ mod tests {
         inherent_signatures.sort();
         if inherent_signatures
             != [
-                "pub fn expose_secret(&self) -> &[u8; KEY_LEN] {",
                 "pub fn generate() -> Result<Self, CryptoError> {",
+                "pub fn seal_object(",
             ]
         {
             violations.push(format!(
