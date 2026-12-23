@@ -78,6 +78,13 @@ fn delete_removes_and_replays() {
 }
 
 #[test]
+fn delete_leaves_no_trace() {
+    let (conformance, root) = adapter();
+    storage_contract::delete_leaves_no_trace(&conformance);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn list_reports_sizes_in_ascending_order() {
     let (conformance, root) = adapter();
     storage_contract::list_reports_sizes_in_ascending_order(&conformance);

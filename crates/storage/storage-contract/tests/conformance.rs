@@ -46,6 +46,11 @@ fn delete_removes_and_replays() {
 }
 
 #[test]
+fn delete_leaves_no_trace() {
+    storage_contract::delete_leaves_no_trace(&reference());
+}
+
+#[test]
 fn list_reports_sizes_in_ascending_order() {
     storage_contract::list_reports_sizes_in_ascending_order(&reference());
 }
