@@ -129,6 +129,12 @@ impl DataEncryptionKey {
         source
             .try_fill_bytes(&mut bytes)
             .map_err(|_| CryptoError::RandomnessUnavailable)?;
+        // A source that reports success without supplying entropy would make
+        // the publicly known zero key a DEK. A genuine all-zero draw has
+        // probability 2^-256, so rejecting it costs nothing.
+        if bytes == [0u8; KEY_LEN] {
+            return Err(CryptoError::RandomnessUnavailable);
+        }
         Ok(Self { bytes })
     }
 
@@ -591,6 +597,40 @@ mod tests {
         );
     }
 
+    /// Reports success without supplying entropy: a faulty source, not an
+    /// unavailable one, so only checking the bytes catches it.
+    struct ZeroSource;
+
+    impl RngCore for ZeroSource {
+        fn next_u32(&mut self) -> u32 {
+            0
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            0
+        }
+
+        fn fill_bytes(&mut self, destination: &mut [u8]) {
+            destination.fill(0);
+        }
+
+        fn try_fill_bytes(&mut self, destination: &mut [u8]) -> Result<(), RandomnessError> {
+            destination.fill(0);
+            Ok(())
+        }
+    }
+
+    impl CryptoRng for ZeroSource {}
+
+    #[test]
+    fn a_source_that_reports_success_with_all_zero_output_produces_no_key() {
+        assert_eq!(
+            DataEncryptionKey::generate_from_source(&mut ZeroSource).err(),
+            Some(CryptoError::RandomnessUnavailable),
+            "a publicly known all-zero key must not become a DEK"
+        );
+    }
+
     #[test]
     fn a_generated_key_seals_and_opens_an_object() {
         let key = DataEncryptionKey::generate().unwrap();
@@ -655,48 +695,141 @@ mod tests {
     /// Rust cannot assert the absence of an API at run time, so the "no way to
     /// supply key bytes" half of the contract is pinned at the source instead:
     /// generation takes no argument, the accessor hands out a shared reference,
-    /// and the field is private. A new constructor, a derivation helper, a seed
-    /// parameter or a mutable accessor fails here, which is the point — that is
-    /// a security decision for a human, not API growth that lands unnoticed.
+    /// the field is private, no derive can copy or compare the key, and the only
+    /// trait impl is the redacting `Debug`. A new constructor, a derivation
+    /// helper, a seed parameter, a `From` impl or a derive fails here, which is
+    /// the point: that is a security decision for a human, not API growth that
+    /// lands unnoticed.
     #[test]
     fn the_key_interface_offers_no_way_to_supply_or_derive_its_bytes() {
-        let source = include_str!("lib.rs");
+        let violations = key_interface_violations(production_source(include_str!("lib.rs")));
 
-        assert_eq!(
-            public_signatures(source, "DataEncryptionKey"),
-            [
+        assert!(violations.is_empty(), "{violations:#?}");
+    }
+
+    /// The scan has to catch each way of reopening the hole, or a green run
+    /// proves nothing.
+    #[test]
+    fn the_interface_scan_catches_each_way_of_supplying_key_bytes() {
+        let allowed = "pub struct DataEncryptionKey {\n    bytes: [u8; KEY_LEN],\n}\n\
+            impl DataEncryptionKey {\n    pub fn generate() -> Result<Self, CryptoError> {\n    }\n    \
+            pub fn expose_secret(&self) -> &[u8; KEY_LEN] {\n    }\n}\n\
+            impl fmt::Debug for DataEncryptionKey {}\n";
+        assert_eq!(key_interface_violations(allowed), Vec::<String>::new());
+
+        let struct_header = "pub struct DataEncryptionKey {";
+        let hostile = [
+            format!("{allowed}impl From<[u8; KEY_LEN]> for DataEncryptionKey {{}}\n"),
+            format!("{allowed}impl\nTryFrom<&[u8]> for DataEncryptionKey {{}}\n"),
+            format!(
+                "{allowed}impl DataEncryptionKey {{\n    \
+                 pub fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {{\n    }}\n}}\n"
+            ),
+            format!("{allowed}impl Clone for DataEncryptionKey {{}}\n"),
+            format!("{allowed}impl PartialEq for DataEncryptionKey {{}}\n"),
+            allowed.replace(struct_header, &format!("#[derive(Clone)]\n{struct_header}")),
+            allowed.replace(
+                struct_header,
+                &format!("#[derive(PartialEq, Eq)]\n#[allow(dead_code)]\n{struct_header}"),
+            ),
+            allowed.replace("    bytes:", "    pub bytes:"),
+        ];
+        for source in hostile {
+            assert!(
+                !key_interface_violations(&source).is_empty(),
+                "the scan missed:\n{source}"
+            );
+        }
+    }
+
+    /// Everything before the test module, so the scan reads the interface and
+    /// not its own fixtures.
+    fn production_source(source: &str) -> &str {
+        source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("split yields at least one part")
+    }
+
+    /// Every way `DataEncryptionKey`'s surface departs from the contract.
+    fn key_interface_violations(source: &str) -> Vec<String> {
+        const NAME: &str = "DataEncryptionKey";
+        let mut violations = Vec::new();
+
+        // Every `impl` header (up to its opening brace), across lines.
+        let mut inherent_signatures = Vec::new();
+        for (position, _) in source.match_indices("impl") {
+            let at_line_start = source[..position]
+                .rsplit('\n')
+                .next()
+                .is_some_and(|prefix| prefix.trim().is_empty());
+            let after = &source[position + 4..];
+            if !at_line_start || !after.starts_with(|c: char| c.is_whitespace() || c == '<') {
+                continue;
+            }
+            let Some(brace) = after.find('{') else {
+                continue;
+            };
+            let header = after[..brace]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !header
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|word| word == NAME)
+            {
+                continue;
+            }
+            match header.as_str() {
+                "DataEncryptionKey" => {
+                    inherent_signatures.extend(
+                        block_body(&after[brace + 1..])
+                            .lines()
+                            .map(str::trim)
+                            .filter(|line| line.starts_with("pub fn "))
+                            .map(str::to_owned),
+                    );
+                }
+                "fmt::Debug for DataEncryptionKey" => {}
+                other => violations.push(format!("unexpected impl: impl {other}")),
+            }
+        }
+        inherent_signatures.sort();
+        if inherent_signatures
+            != [
                 "pub fn expose_secret(&self) -> &[u8; KEY_LEN] {",
-                "pub fn generate() -> Result<Self, CryptoError> {"
+                "pub fn generate() -> Result<Self, CryptoError> {",
             ]
-        );
-        assert!(
-            !struct_fields(source, "DataEncryptionKey")
-                .iter()
-                .any(|field| field.starts_with("pub ")),
-            "a public field would let a caller build a key from chosen bytes"
-        );
-    }
+        {
+            violations.push(format!(
+                "unexpected public methods: {inherent_signatures:?}"
+            ));
+        }
 
-    /// The `pub fn` signature lines of the first inherent `impl` block for
-    /// `name`, sorted.
-    fn public_signatures(source: &str, name: &str) -> Vec<String> {
-        let mut signatures: Vec<String> = impl_block(source, name)
+        // Attributes (a derive) between the previous item and the struct.
+        let header = format!("pub struct {NAME} {{");
+        let start = source.find(&header).expect("a struct definition");
+        let preceding: Vec<&str> = source[..start]
             .lines()
-            .map(str::trim)
-            .filter(|line| line.starts_with("pub fn "))
-            .map(str::to_owned)
+            .rev()
+            .take_while(|line| line.trim_start().starts_with("#["))
             .collect();
-        signatures.sort();
-        signatures
+        if preceding.iter().any(|line| line.contains("derive")) {
+            violations.push(format!("derive on the key type: {preceding:?}"));
+        }
+        if struct_fields(source, NAME)
+            .iter()
+            .any(|field| field.starts_with("pub "))
+        {
+            violations.push("a public field lets a caller build a key from chosen bytes".into());
+        }
+        violations
     }
 
-    /// The body of the first `impl <name> {` block in `source`.
-    fn impl_block(source: &str, name: &str) -> String {
-        let header = format!("impl {name} {{");
-        let start = source.find(&header).expect("an inherent impl block") + header.len();
-        let body = &source[start..];
+    /// The text up to the brace that closes a block whose opening brace was
+    /// just consumed.
+    fn block_body(body: &str) -> &str {
         let mut depth = 1usize;
-        let mut end = body.len();
         for (index, character) in body.char_indices() {
             match character {
                 '{' => depth += 1,
@@ -704,11 +837,10 @@ mod tests {
                 _ => {}
             }
             if depth == 0 {
-                end = index;
-                break;
+                return &body[..index];
             }
         }
-        body[..end].to_owned()
+        body
     }
 
     /// The field declarations of `pub struct <name> { .. }`, one per line.
