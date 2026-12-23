@@ -1,10 +1,7 @@
 //! Pure validation and evaluation of storage durability policies.
 use std::collections::{BTreeMap, BTreeSet};
 
-use storage_model::{
-    AvailabilityStatus, FailureDomainKind, IntegrityStatus, ReplicaState, StorageClass,
-    StorageSnapshot, VerificationStatus,
-};
+use storage_model::{FailureDomainKind, StorageClass, StorageSnapshot};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StoragePolicy {
@@ -81,11 +78,7 @@ pub fn evaluate(
         .replicas
         .iter()
         .filter(|replica| {
-            replica.state == ReplicaState::Verified
-                && replica.verification == VerificationStatus::Verified
-                && replica.integrity == IntegrityStatus::Healthy
-                && replica.availability == AvailabilityStatus::Available
-                && eligible_resource_ids.contains(&replica.resource)
+            replica.is_verified() && eligible_resource_ids.contains(&replica.resource)
         })
         .collect();
 

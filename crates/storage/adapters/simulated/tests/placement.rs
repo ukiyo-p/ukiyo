@@ -75,7 +75,7 @@ fn policy() -> StoragePolicy {
 fn request() -> PlacementRequest {
     PlacementRequest {
         blob_size_bytes: PAYLOAD.len() as u64,
-        existing_resource_ids: Vec::new(),
+        existing_replicas: Vec::new(),
         target_replica_count: 2,
     }
 }

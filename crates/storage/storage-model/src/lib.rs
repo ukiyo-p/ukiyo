@@ -97,6 +97,17 @@ pub struct StorageSnapshot {
     pub resources: Vec<StorageResource>,
     pub replicas: Vec<Replica>,
 }
+impl Replica {
+    /// True when this copy is verified, intact and readable: the facts a replica
+    /// must show before it can count toward a durability requirement. Whether
+    /// its resource is durable and allowed is a separate, resource-level check.
+    pub fn is_verified(&self) -> bool {
+        self.state == ReplicaState::Verified
+            && self.verification == VerificationStatus::Verified
+            && self.integrity == IntegrityStatus::Healthy
+            && self.availability == AvailabilityStatus::Available
+    }
+}
 impl StorageResource {
     pub fn free_bytes(&self) -> Option<u64> {
         self.capacity_bytes
@@ -109,7 +120,10 @@ impl StorageResource {
 }
 #[cfg(test)]
 mod tests {
-    use super::{ResourceHealth, ResourceId, StorageClass, StorageResource};
+    use super::{
+        AvailabilityStatus, BlobId, IntegrityStatus, Replica, ReplicaId, ReplicaState,
+        ResourceHealth, ResourceId, StorageClass, StorageResource, VerificationStatus,
+    };
     use std::collections::BTreeSet;
     fn resource() -> StorageResource {
         StorageResource {
@@ -121,6 +135,38 @@ mod tests {
             domains: BTreeSet::new(),
             capabilities: BTreeSet::new(),
         }
+    }
+    fn replica() -> Replica {
+        Replica {
+            id: ReplicaId("r".into()),
+            blob: BlobId("b".into()),
+            resource: ResourceId("one".into()),
+            state: ReplicaState::Verified,
+            verification: VerificationStatus::Verified,
+            integrity: IntegrityStatus::Healthy,
+            availability: AvailabilityStatus::Available,
+            verified_at_unix: Some(1),
+            last_existence_check_unix: Some(1),
+            last_read_unix: None,
+            last_write_unix: Some(1),
+            size_bytes: 1,
+        }
+    }
+    #[test]
+    fn only_a_verified_healthy_available_replica_is_verified() {
+        assert!(replica().is_verified());
+        let mut r = replica();
+        r.state = ReplicaState::Quarantined;
+        assert!(!r.is_verified());
+        let mut r = replica();
+        r.verification = VerificationStatus::Pending;
+        assert!(!r.is_verified());
+        let mut r = replica();
+        r.integrity = IntegrityStatus::Corrupt;
+        assert!(!r.is_verified());
+        let mut r = replica();
+        r.availability = AvailabilityStatus::Unavailable;
+        assert!(!r.is_verified());
     }
     #[test]
     fn ephemeral_resources_are_excluded_from_durability() {
