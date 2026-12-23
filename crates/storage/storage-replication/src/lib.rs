@@ -218,13 +218,15 @@ fn within_limits(
                     limits.max_concurrent_jobs
                 ),
             ));
-        } else if scheduled_bytes.saturating_add(job.size_bytes) > limits.max_bytes_per_plan {
+        } else if job.size_bytes > limits.max_bytes_per_plan.saturating_sub(scheduled_bytes) {
+            // Compare against the remaining budget: a saturating sum would
+            // clamp at u64::MAX and admit work past a maximal budget.
             deferred.push((
                 job,
                 format!("byte budget of {} reached", limits.max_bytes_per_plan),
             ));
         } else {
-            scheduled_bytes = scheduled_bytes.saturating_add(job.size_bytes);
+            scheduled_bytes += job.size_bytes;
             jobs.push(job);
         }
     }
@@ -756,6 +758,32 @@ mod tests {
         assert_eq!(plan.jobs.len(), 2);
         assert_eq!(plan.deferred.len(), 1);
         assert_eq!(plan.deferred[0].1, "byte budget of 25 reached");
+        assert!(!plan.satisfied);
+    }
+
+    #[test]
+    fn a_maximum_byte_budget_cannot_admit_work_that_overflows_it() {
+        let snapshot = snapshot(
+            vec![
+                resource("one", [site("north")]),
+                resource("two", [site("south")]),
+                resource("three", [site("east")]),
+            ],
+            vec![replica("r1", "a", "one")],
+        );
+        let half_plus_one = (u64::MAX / 2) + 1;
+        let mut offered = placement("a", &["two", "three"]);
+        offered.size_bytes = half_plus_one;
+
+        let plan = plan(&policy(3), &limits(10, u64::MAX), &[offered], &snapshot).unwrap();
+
+        // Two copies sum to 2^64, one more than the budget: only one fits.
+        assert_eq!(plan.jobs.len(), 1);
+        assert_eq!(plan.deferred.len(), 1);
+        assert_eq!(
+            plan.deferred[0].1,
+            format!("byte budget of {} reached", u64::MAX)
+        );
         assert!(!plan.satisfied);
     }
 
