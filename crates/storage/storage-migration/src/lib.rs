@@ -8,6 +8,15 @@
 //!
 //! Reported failures abort the job; returned errors mean the step was refused
 //! before it could weaken anything.
+//!
+//! [`MigrationJob`] moves one blob. Decommissioning a whole resource is the
+//! same sequencing at resource scope — [`mark_draining`], [`plan_drain`] and
+//! [`retire_resource`] — and every copy a drain plans is executed by its own
+//! [`MigrationJob`].
+
+mod drain;
+
+pub use drain::{DrainError, DrainPlan, mark_draining, plan_drain, retire_resource};
 
 use storage_core::transition_allowed;
 use storage_model::{
@@ -449,7 +458,7 @@ fn ensure_not_weakened(before: &PolicyReport, after: &PolicyReport) -> Result<()
 
 /// A source must itself be a fully accounted replica: copying a corrupt or
 /// unreadable source would propagate the damage to the destination.
-fn migratable(replica: &Replica) -> bool {
+pub(crate) fn migratable(replica: &Replica) -> bool {
     replica.state == ReplicaState::Verified
         && replica.verification == VerificationStatus::Verified
         && replica.integrity == IntegrityStatus::Healthy
