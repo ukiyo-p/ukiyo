@@ -161,7 +161,10 @@ impl LocalFsBackend {
     #[cfg(unix)]
     fn sync_directory(path: &Path) -> io::Result<()> {
         // Prevent path traversal attacks by rejecting paths containing '..'.
-        if path.components().any(|c| c == std::path::Component::ParentDir) {
+        if path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("Invalid input: {}", path.display()),
@@ -173,7 +176,10 @@ impl LocalFsBackend {
     #[cfg(not(unix))]
     fn sync_directory(path: &Path) -> io::Result<()> {
         // Prevent path traversal attacks by rejecting paths containing '..'.
-        if path.components().any(|c| c == std::path::Component::ParentDir) {
+        if path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("Invalid input: {}", path.display()),
