@@ -1,11 +1,12 @@
-//! Deterministic replication planning.
+//! Deterministic replication planning, and the commit that follows a verified copy.
 //!
 //! A plan is a pure function of the durability policy, the placement targets
 //! offered for each blob and the current replica facts: identical inputs always
 //! produce an identical plan, independent of map or set iteration order. A plan
 //! only ever adds replicas, so nothing it schedules can reduce a verified
 //! replica count. It stays advisory — the worker revalidates against fresh facts
-//! before executing, and verifies each destination before any source retirement.
+//! before executing, and [`commit_verified_copy`] records a destination only
+//! after the caller has read it back and matched it to its source.
 
 use std::collections::BTreeMap;
 
@@ -77,6 +78,174 @@ pub enum PlanError {
 impl From<PolicyError> for PlanError {
     fn from(error: PolicyError) -> Self {
         Self::Policy(error)
+    }
+}
+
+/// What the caller observed after copying one planned replica and reading it back.
+///
+/// The copy itself is the caller's job. This crate only records the observation,
+/// so a digest mismatch is a fact the caller reports rather than a byte the
+/// planner has to fetch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CopyVerification {
+    /// The destination bytes matched the source digest.
+    Matched,
+    /// The destination bytes did not match, or could not be read.
+    Rejected { reason: String },
+}
+
+/// Why a planned copy was not recorded as a verified replica.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CommitError {
+    /// The policy is ambiguous or contradictory.
+    Policy(PolicyError),
+    /// The plan named a resource the snapshot does not contain.
+    MissingResource(ResourceId),
+    /// The destination is offline, draining, or ephemeral, so a copy there
+    /// would not count and must not be recorded as if it did.
+    DestinationNotEligible(ResourceId),
+    /// The destination has less free space than the copy needs.
+    InsufficientCapacity {
+        free_bytes: u64,
+        required_bytes: u64,
+    },
+    /// The caller reported that the read-back failed. The snapshot is unchanged.
+    VerificationFailed { reason: String },
+    /// A replica with this id already exists for a different blob or resource.
+    ReplicaIdTaken(ReplicaId),
+}
+
+impl From<PolicyError> for CommitError {
+    fn from(error: PolicyError) -> Self {
+        Self::Policy(error)
+    }
+}
+
+/// What recording one verified copy changed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CommitOutcome {
+    /// The destination now counts toward durability.
+    Committed {
+        snapshot: StorageSnapshot,
+        replica: ReplicaId,
+        /// Verified replicas of this blob after the commit.
+        verified_replica_count: usize,
+    },
+    /// The destination was already a counted replica of this blob. Replaying a
+    /// commit must not add a second copy or rewrite the facts already recorded.
+    AlreadyCommitted {
+        snapshot: StorageSnapshot,
+        replica: ReplicaId,
+    },
+}
+
+/// Record one planned copy as a verified replica, or refuse it.
+///
+/// Refuses unless `verification` is [`CopyVerification::Matched`]: a rejected
+/// read-back, a missing resource, an ineligible destination and a shortfall of
+/// free space all leave the caller's snapshot untouched. A matching read-back
+/// adds exactly one replica, and only when that replica counts — policy is
+/// re-evaluated with and without it, and a copy that would not raise the
+/// verified count is not recorded. Committing a replica that already counts is
+/// a no-op, so an interrupted commit can be replayed.
+pub fn commit_verified_copy(
+    policy: &StoragePolicy,
+    snapshot: &StorageSnapshot,
+    job: &ReplicationJob,
+    replica_id: &ReplicaId,
+    verification: &CopyVerification,
+    observed_at_unix: u64,
+) -> Result<CommitOutcome, CommitError> {
+    if let CopyVerification::Rejected { reason } = verification {
+        return Err(CommitError::VerificationFailed {
+            reason: reason.clone(),
+        });
+    }
+
+    if let Some(existing) = snapshot
+        .replicas
+        .iter()
+        .find(|replica| &replica.id == replica_id)
+    {
+        if existing.blob != job.blob || existing.resource != job.resource {
+            return Err(CommitError::ReplicaIdTaken(replica_id.clone()));
+        }
+        if storage_policy::counts_toward_durability(existing) {
+            return Ok(CommitOutcome::AlreadyCommitted {
+                snapshot: snapshot.clone(),
+                replica: replica_id.clone(),
+            });
+        }
+    }
+
+    let Some(destination) = snapshot
+        .resources
+        .iter()
+        .find(|resource| resource.id == job.resource)
+    else {
+        return Err(CommitError::MissingResource(job.resource.clone()));
+    };
+    if !destination.eligible_for_durability() {
+        return Err(CommitError::DestinationNotEligible(job.resource.clone()));
+    }
+    if let Some(free_bytes) = destination.free_bytes()
+        && free_bytes < job.size_bytes
+    {
+        return Err(CommitError::InsufficientCapacity {
+            free_bytes,
+            required_bytes: job.size_bytes,
+        });
+    }
+
+    let mut candidate = snapshot.clone();
+    let committed = verified_replica(job, replica_id, observed_at_unix);
+    match candidate
+        .replicas
+        .iter_mut()
+        .find(|replica| &replica.id == replica_id)
+    {
+        Some(existing) => *existing = committed,
+        None => candidate.replicas.push(committed),
+    }
+
+    let after = evaluate(policy, &candidate)?;
+    let without = StorageSnapshot {
+        resources: candidate.resources.clone(),
+        replicas: candidate
+            .replicas
+            .iter()
+            .filter(|replica| &replica.id != replica_id)
+            .cloned()
+            .collect(),
+    };
+    let baseline = evaluate(policy, &without)?;
+    if after.verified_replica_count != baseline.verified_replica_count + 1 {
+        return Err(CommitError::DestinationNotEligible(job.resource.clone()));
+    }
+
+    Ok(CommitOutcome::Committed {
+        replica: replica_id.clone(),
+        verified_replica_count: after.verified_replica_count,
+        snapshot: candidate,
+    })
+}
+
+/// The replica a verified read-back establishes. Integrity and availability are
+/// timestamped because both decay; a later scrub is what re-checks them.
+fn verified_replica(job: &ReplicationJob, id: &ReplicaId, observed_at_unix: u64) -> Replica {
+    Replica {
+        id: id.clone(),
+        blob: job.blob.clone(),
+        resource: job.resource.clone(),
+        state: ReplicaState::Verified,
+        verification: VerificationStatus::Verified,
+        integrity: IntegrityStatus::Healthy,
+        availability: AvailabilityStatus::Available,
+        verified_at_unix: Some(observed_at_unix),
+        last_existence_check_unix: Some(observed_at_unix),
+        last_read_unix: Some(observed_at_unix),
+        last_write_unix: Some(observed_at_unix),
+        size_bytes: job.size_bytes,
     }
 }
 
@@ -351,7 +520,10 @@ mod tests {
     };
     use storage_policy::{PolicyError, StoragePolicy};
 
-    use super::{BlobPlacement, PlanError, ReplicationLimits, plan};
+    use super::{
+        BlobPlacement, CommitError, CommitOutcome, CopyVerification, PlanError, ReplicationJob,
+        ReplicationLimits, commit_verified_copy, plan,
+    };
 
     fn site(value: &str) -> FailureDomain {
         FailureDomain {
@@ -1020,5 +1192,184 @@ mod tests {
         assert_eq!(scheduled, vec!["two"]);
         assert!(plan.unschedulable.is_empty());
         assert!(plan.satisfied);
+    }
+
+    fn job(blob: &str, resource: &str) -> ReplicationJob {
+        ReplicationJob {
+            blob: BlobId(blob.into()),
+            resource: ResourceId(resource.into()),
+            size_bytes: 10,
+            reason: "1 of 2 verified replicas".into(),
+        }
+    }
+
+    fn committed(snapshot: &StorageSnapshot) -> StorageSnapshot {
+        match commit_verified_copy(
+            &policy(2),
+            snapshot,
+            &job("a", "two"),
+            &ReplicaId("r2".into()),
+            &CopyVerification::Matched,
+            20,
+        )
+        .unwrap()
+        {
+            CommitOutcome::Committed { snapshot, .. } => snapshot,
+            other => panic!("expected a commit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_matched_read_back_adds_one_counted_replica() {
+        let snapshot = snapshot(three_sites(), vec![replica("r1", "a", "one")]);
+
+        let outcome = commit_verified_copy(
+            &policy(2),
+            &snapshot,
+            &job("a", "two"),
+            &ReplicaId("r2".into()),
+            &CopyVerification::Matched,
+            20,
+        )
+        .unwrap();
+
+        let CommitOutcome::Committed {
+            snapshot: next,
+            replica,
+            verified_replica_count,
+        } = outcome
+        else {
+            panic!("expected a commit, got {outcome:?}");
+        };
+        assert_eq!(replica, ReplicaId("r2".into()));
+        assert_eq!(verified_replica_count, 2);
+        assert_eq!(next.replicas.len(), 2);
+        let added = next
+            .replicas
+            .iter()
+            .find(|replica| replica.id.0 == "r2")
+            .unwrap();
+        assert_eq!(added.state, ReplicaState::Verified);
+        assert_eq!(added.verification, VerificationStatus::Verified);
+        assert_eq!(added.integrity, IntegrityStatus::Healthy);
+        assert_eq!(added.verified_at_unix, Some(20));
+        // The source is untouched: a commit adds a copy, it never rewrites one.
+        assert_eq!(next.replicas[0], snapshot.replicas[0]);
+    }
+
+    #[test]
+    fn a_rejected_read_back_records_nothing() {
+        let snapshot = snapshot(three_sites(), vec![replica("r1", "a", "one")]);
+
+        let error = commit_verified_copy(
+            &policy(2),
+            &snapshot,
+            &job("a", "two"),
+            &ReplicaId("r2".into()),
+            &CopyVerification::Rejected {
+                reason: "digest mismatch".into(),
+            },
+            20,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            CommitError::VerificationFailed {
+                reason: "digest mismatch".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_copy_onto_an_ineligible_resource_is_not_recorded() {
+        let mut resources = three_sites();
+        resources[1].health = ResourceHealth::Draining;
+        let snapshot = snapshot(resources, vec![replica("r1", "a", "one")]);
+
+        let error = commit_verified_copy(
+            &policy(2),
+            &snapshot,
+            &job("a", "two"),
+            &ReplicaId("r2".into()),
+            &CopyVerification::Matched,
+            20,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            CommitError::DestinationNotEligible(ResourceId("two".into()))
+        );
+    }
+
+    #[test]
+    fn a_copy_the_destination_cannot_hold_is_not_recorded() {
+        let mut resources = three_sites();
+        resources[1].capacity_bytes = Some(4);
+        resources[1].used_bytes = Some(0);
+        let snapshot = snapshot(resources, vec![replica("r1", "a", "one")]);
+        let mut oversized = job("a", "two");
+        oversized.size_bytes = 10;
+
+        let error = commit_verified_copy(
+            &policy(2),
+            &snapshot,
+            &oversized,
+            &ReplicaId("r2".into()),
+            &CopyVerification::Matched,
+            20,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            CommitError::InsufficientCapacity {
+                free_bytes: 4,
+                required_bytes: 10,
+            }
+        );
+    }
+
+    #[test]
+    fn replaying_a_commit_does_not_add_a_second_replica() {
+        let snapshot = snapshot(three_sites(), vec![replica("r1", "a", "one")]);
+        let once = committed(&snapshot);
+
+        let outcome = commit_verified_copy(
+            &policy(2),
+            &once,
+            &job("a", "two"),
+            &ReplicaId("r2".into()),
+            &CopyVerification::Matched,
+            99,
+        )
+        .unwrap();
+
+        let CommitOutcome::AlreadyCommitted {
+            snapshot: twice, ..
+        } = outcome
+        else {
+            panic!("expected a replay, got {outcome:?}");
+        };
+        assert_eq!(twice.replicas.len(), once.replicas.len());
+        // A replay leaves the recorded observation times alone.
+        assert_eq!(twice, once);
+    }
+
+    #[test]
+    fn a_commit_never_lowers_the_verified_count() {
+        let snapshot = snapshot(three_sites(), vec![replica("r1", "a", "one")]);
+        let before = storage_policy::evaluate(&policy(2), &snapshot)
+            .unwrap()
+            .verified_replica_count;
+
+        let next = committed(&snapshot);
+        let after = storage_policy::evaluate(&policy(2), &next)
+            .unwrap()
+            .verified_replica_count;
+
+        assert!(after > before);
+        assert_eq!(after, before + 1);
     }
 }
