@@ -241,16 +241,15 @@ fn encode_field(value: &str) -> Result<String, JournalError> {
     // to make those escapes unreachable, so a checkpoint whose name contained
     // a tab could never be recorded.
     //
-    // Percent stays refused. The decoder accepts only the four escapes this
-    // function writes, and a value that already contains `%` would encode to
-    // a sequence the decoder does not know (`%25` is not one of them — the
-    // encoder used to claim it wrote that escape and never did). Recording
-    // such a field would append a line replay then refuses, which is the
-    // failure an empty field is already rejected to avoid.
-    if value.is_empty() || value.contains('%') {
+    // Percent is escaped first so it must precede the other escapes: the
+    // decoder reads `%25` back as `%`, so a value like `disk 95% full` round
+    // trips unchanged, and escaping `%` first keeps the escapes this function
+    // writes from being re-escaped by the later replacements.
+    if value.is_empty() {
         return Err(JournalError::InvalidTransition);
     }
     Ok(value
+        .replace('%', "%25")
         .replace('\t', "%09")
         .replace('\n', "%0A")
         .replace('\r', "%0D"))
@@ -656,7 +655,7 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_field_and_a_percent_are_still_refused() {
+    fn an_empty_field_is_still_refused() {
         let path = path();
         let mut journal = JobJournal::open(&path).unwrap();
         journal.append(&path, "start", JobEvent::Started).unwrap();
@@ -671,19 +670,30 @@ mod tests {
             ),
             Err(JournalError::InvalidTransition)
         ));
-        assert!(matches!(
-            journal.append(
-                &path,
-                "copy-2",
-                JobEvent::Checkpoint {
-                    name: "100%".into(),
-                    completed: false
-                }
-            ),
-            Err(JournalError::InvalidTransition)
-        ));
-        // Neither refusal wrote a record.
+        // The refusal wrote no record.
         assert_eq!(JobJournal::open(&path).unwrap().records().len(), 1);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_field_with_a_percent_round_trips() {
+        let path = path();
+        let mut journal = JobJournal::open(&path).unwrap();
+        journal.append(&path, "start", JobEvent::Started).unwrap();
+        let checkpoint = JobEvent::Checkpoint {
+            name: "disk 95% full".into(),
+            completed: false,
+        };
+        let failed = JobEvent::Failed {
+            reason: "quota 100% used".into(),
+        };
+
+        journal.append(&path, "copy-1", checkpoint.clone()).unwrap();
+        journal.append(&path, "fail-1", failed.clone()).unwrap();
+
+        let restored = JobJournal::open(&path).unwrap();
+        assert_eq!(restored.records()[1].event, checkpoint);
+        assert_eq!(restored.records()[2].event, failed);
         fs::remove_file(path).unwrap();
     }
 
