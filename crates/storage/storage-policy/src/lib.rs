@@ -65,6 +65,19 @@ pub fn counts_toward_durability(replica: &Replica) -> bool {
 
 /// Evaluate verified replicas without relaxing any requirement.
 ///
+/// A counted replica is one durable location of one blob. Two verified copies
+/// of the same blob on one resource are one replica: losing that resource
+/// loses both, so counting both would report a requirement met by a single
+/// failure domain. A different blob on that resource is a different object,
+/// and collapsing it into the first blob's location would undercount the
+/// snapshot. Placement already refuses a second copy of one blob on a resource
+/// that holds one (`counted_existing` keeps one entry per resource for the
+/// blob it is placing); this is the accounting that placement's comment says
+/// it matches, applied per blob.
+///
+/// The report is for the whole snapshot. Callers that need one blob's
+/// durability pass that blob's replicas only.
+///
 /// `Unsatisfiable` means the current eligible resource inventory cannot meet the
 /// policy even if every resource held a verified replica. A `Deficit` means the
 /// inventory could meet it, but the current snapshot does not yet do so.
@@ -89,16 +102,30 @@ pub fn evaluate(
         .iter()
         .map(|resource| &resource.id)
         .collect();
+    // One (blob, resource) pair is one location. The first copy that counts
+    // represents it; a second copy of the same blob there adds no place to
+    // recover that blob from. A different blob on the same resource is its
+    // own location and still counts.
+    let mut counted_locations = BTreeSet::new();
     let eligible_replicas: Vec<_> = snapshot
         .replicas
         .iter()
         .filter(|replica| {
-            counts_toward_durability(replica) && eligible_resource_ids.contains(&replica.resource)
+            counts_toward_durability(replica)
+                && eligible_resource_ids.contains(&replica.resource)
+                && counted_locations.insert((&replica.blob, &replica.resource))
         })
         .collect();
 
+    // Domain diversity is a property of the resources that hold a counted
+    // copy, not of how many blobs sit on them. Two blobs on one site are
+    // still one site.
     let mut counts = BTreeMap::<FailureDomainKind, usize>::new();
+    let mut counted_domain_resources = BTreeSet::new();
     for replica in &eligible_replicas {
+        if !counted_domain_resources.insert(&replica.resource) {
+            continue;
+        }
         if let Some(resource) = eligible_resources
             .iter()
             .find(|resource| resource.id == replica.resource)
@@ -189,9 +216,13 @@ mod tests {
     }
 
     fn replica(id: &str, resource: &str) -> Replica {
+        replica_of(id, "blob", resource)
+    }
+
+    fn replica_of(id: &str, blob: &str, resource: &str) -> Replica {
         Replica {
             id: ReplicaId(id.into()),
-            blob: BlobId("blob".into()),
+            blob: BlobId(blob.into()),
             resource: ResourceId(resource.into()),
             state: ReplicaState::Verified,
             verification: VerificationStatus::Verified,
@@ -246,6 +277,51 @@ mod tests {
         assert_eq!(report.verified_replica_count, 2);
         assert_eq!(report.replica_deficit, 0);
         assert_eq!(report.status, PolicyStatus::Compliant);
+    }
+
+    #[test]
+    fn two_copies_of_one_blob_on_one_resource_count_as_one_replica() {
+        let snapshot = StorageSnapshot {
+            resources: vec![resource("one", "north"), resource("two", "south")],
+            replicas: vec![replica("r1", "one"), replica("r1-again", "one")],
+        };
+
+        let report = evaluate(&policy(2), &snapshot).unwrap();
+
+        assert_eq!(report.verified_replica_count, 1);
+        assert_eq!(report.replica_deficit, 1);
+        assert_eq!(report.status, PolicyStatus::Deficit);
+        assert_eq!(
+            report.domain_counts,
+            vec![(FailureDomainKind::Site, 1)],
+            "a second copy on the same resource is the same failure domain"
+        );
+    }
+
+    #[test]
+    fn distinct_blobs_on_one_resource_each_count() {
+        let snapshot = StorageSnapshot {
+            resources: vec![resource("one", "north"), resource("two", "south")],
+            replicas: vec![
+                replica_of("a1", "blob-a", "one"),
+                replica_of("b1", "blob-b", "one"),
+                replica_of("a2", "blob-a", "two"),
+            ],
+        };
+
+        let report = evaluate(&policy(2), &snapshot).unwrap();
+
+        assert_eq!(
+            report.verified_replica_count, 3,
+            "blob-b on resource one is its own location"
+        );
+        assert_eq!(report.replica_deficit, 0);
+        assert_eq!(report.status, PolicyStatus::Compliant);
+        assert_eq!(
+            report.domain_counts,
+            vec![(FailureDomainKind::Site, 2)],
+            "a second blob on a resource adds a replica, not a new site"
+        );
     }
 
     #[test]
