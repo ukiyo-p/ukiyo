@@ -518,11 +518,11 @@ mod tests {
         ReplicaId, ReplicaState, ResourceHealth, ResourceId, StorageClass, StorageResource,
         StorageSnapshot, VerificationStatus,
     };
-    use storage_policy::{PolicyError, StoragePolicy};
+    use storage_policy::{PolicyError, PolicyStatus, StoragePolicy, evaluate};
 
     use super::{
         BlobPlacement, CommitError, CommitOutcome, CopyVerification, PlanError, ReplicationJob,
-        ReplicationLimits, commit_verified_copy, plan,
+        ReplicationLimits, commit_verified_copy, plan, planned_replica,
     };
 
     fn site(value: &str) -> FailureDomain {
@@ -1371,5 +1371,135 @@ mod tests {
 
         assert!(after > before);
         assert_eq!(after, before + 1);
+    }
+
+    /// Execute a plan's scheduled jobs into a fresh snapshot: each job becomes
+    /// the verified replica it would produce on the wire. The deferred and
+    /// unschedulable work is deliberately excluded — the invariant under test
+    /// is that `plan.satisfied` matches what the policy reports after only the
+    /// jobs that actually run.
+    fn after_execution(
+        plan: &super::ReplicationPlan,
+        snapshot: &StorageSnapshot,
+    ) -> StorageSnapshot {
+        let mut replicas = snapshot.replicas.clone();
+        for job in &plan.jobs {
+            replicas.push(planned_replica(&job.blob, &job.resource, job.size_bytes));
+        }
+        StorageSnapshot {
+            resources: snapshot.resources.clone(),
+            replicas,
+        }
+    }
+
+    #[test]
+    fn a_satisfied_plan_and_the_policy_agree_on_durability() {
+        let snapshot = snapshot(three_sites(), vec![replica("r1", "a", "one")]);
+
+        let plan = plan(
+            &policy(2),
+            &limits(10, u64::MAX),
+            &[placement("a", &["two", "three"])],
+            &snapshot,
+        )
+        .unwrap();
+
+        let after = after_execution(&plan, &snapshot);
+        let report = evaluate(&policy(2), &after).unwrap();
+
+        assert!(plan.satisfied);
+        assert_eq!(
+            report.status,
+            PolicyStatus::Compliant,
+            "replication reported satisfied={} while the policy counted {} of 2 verified replicas",
+            plan.satisfied,
+            report.verified_replica_count,
+        );
+    }
+
+    #[test]
+    fn a_deferred_plan_and_the_policy_agree_on_durability() {
+        let snapshot = snapshot(
+            vec![
+                resource("one", [site("north")]),
+                resource("two", [site("south")]),
+                resource("three", [site("east")]),
+                resource("four", [site("west")]),
+            ],
+            vec![replica("r1", "a", "one")],
+        );
+
+        let plan = plan(
+            &policy(4),
+            &limits(2, u64::MAX),
+            &[placement("a", &["two", "three", "four"])],
+            &snapshot,
+        )
+        .unwrap();
+
+        let after = after_execution(&plan, &snapshot);
+        let report = evaluate(&policy(4), &after).unwrap();
+
+        assert!(!plan.satisfied);
+        assert_ne!(
+            report.status,
+            PolicyStatus::Compliant,
+            "replication reported satisfied={} while the policy counted {} of 4 verified replicas",
+            plan.satisfied,
+            report.verified_replica_count,
+        );
+    }
+
+    #[test]
+    fn an_unschedulable_plan_and_the_policy_agree_on_durability() {
+        let snapshot = snapshot(three_sites(), vec![replica("r1", "a", "one")]);
+
+        let plan = plan(
+            &policy(3),
+            &limits(10, u64::MAX),
+            &[placement("a", &["two"])],
+            &snapshot,
+        )
+        .unwrap();
+
+        let after = after_execution(&plan, &snapshot);
+        let report = evaluate(&policy(3), &after).unwrap();
+
+        assert!(!plan.satisfied);
+        assert_ne!(
+            report.status,
+            PolicyStatus::Compliant,
+            "replication reported satisfied={} while the policy counted {} of 3 verified replicas",
+            plan.satisfied,
+            report.verified_replica_count,
+        );
+    }
+
+    #[test]
+    fn a_converged_plan_and_the_policy_agree_on_durability() {
+        let snapshot = snapshot(
+            three_sites(),
+            vec![replica("r1", "a", "one"), replica("r2", "a", "two")],
+        );
+
+        let plan = plan(
+            &policy(2),
+            &limits(10, u64::MAX),
+            &[placement("a", &["three"])],
+            &snapshot,
+        )
+        .unwrap();
+
+        let after = after_execution(&plan, &snapshot);
+        let report = evaluate(&policy(2), &after).unwrap();
+
+        assert!(plan.satisfied);
+        assert_eq!(
+            report.status,
+            PolicyStatus::Compliant,
+            "replication reported satisfied={} while the policy counted {} of 2 verified replicas",
+            plan.satisfied,
+            report.verified_replica_count,
+        );
     }
 }
