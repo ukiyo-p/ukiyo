@@ -255,7 +255,11 @@ fn verified_replica(job: &ReplicationJob, id: &ReplicaId, observed_at_unix: u64)
 /// count toward the deficit (REQ-STO-002); a pending, corrupt or unavailable
 /// copy never cancels work. Offered targets are deduplicated and any target
 /// that already holds a counting replica is dropped, since a second copy there
-/// adds no location to recover from. The remaining targets are taken in order
+/// adds no location to recover from. A target that cannot hold the copy is
+/// dropped too: a resource with less free space than the copy needs is refused
+/// by [`commit_verified_copy`], so scheduling it would plan work that can never
+/// be recorded, and free space is accounted across the whole plan rather than
+/// per blob. The remaining targets are taken in order
 /// of how many unmet requirements a copy on them closes — the count deficit
 /// and any unrepresented failure-domain kind — with ties going to the lower
 /// resource ID, so one copy that closes both does not cost two jobs, and no
@@ -282,6 +286,13 @@ pub fn plan(
     let mut needed = Vec::new();
     let mut converged = Vec::new();
     let mut unschedulable = Vec::new();
+    // Free space still available per resource, spent as copies are scheduled:
+    // two blobs that both fit a resource on their own may not fit it together.
+    let mut remaining_free: BTreeMap<ResourceId, Option<u64>> = snapshot
+        .resources
+        .iter()
+        .map(|resource| (resource.id.clone(), resource.free_bytes()))
+        .collect();
     for (blob, placement) in offered {
         let held: Vec<Replica> = snapshot
             .replicas
@@ -313,6 +324,14 @@ pub fn plan(
         candidates.dedup();
         candidates
             .retain(|target| !holds_counting_replica(&simulated, &snapshot.resources, target));
+        // A target with too little free space cannot hold this copy, so planning
+        // it would schedule a job `commit_verified_copy` refuses.
+        candidates.retain(|target| {
+            remaining_free
+                .get(target)
+                .and_then(|free| *free)
+                .is_none_or(|free| free >= placement.size_bytes)
+        });
         while report.status != PolicyStatus::Compliant {
             // Take the target that closes the most unmet requirements, so a
             // copy that closes only the count deficit does not consume a job and
@@ -351,6 +370,9 @@ pub fn plan(
                 size_bytes: placement.size_bytes,
                 reason: unmet(policy, &report),
             });
+            if let Some(free) = remaining_free.entry(target.clone()).or_default() {
+                *free = free.saturating_sub(placement.size_bytes);
+            }
             simulated.push(planned_replica(blob, &target, placement.size_bytes));
             report = next;
         }
@@ -935,14 +957,14 @@ mod tests {
 
     #[test]
     fn a_maximum_byte_budget_cannot_admit_work_that_overflows_it() {
-        let snapshot = snapshot(
-            vec![
-                resource("one", [site("north")]),
-                resource("two", [site("south")]),
-                resource("three", [site("east")]),
-            ],
-            vec![replica("r1", "a", "one")],
-        );
+        // Capacity is left undeclared so the copy is refused by the budget
+        // alone: the size here is far past any finite resource's free space.
+        let mut resources = three_sites();
+        for resource in &mut resources {
+            resource.capacity_bytes = None;
+            resource.used_bytes = None;
+        }
+        let snapshot = snapshot(resources, vec![replica("r1", "a", "one")]);
         let half_plus_one = (u64::MAX / 2) + 1;
         let mut offered = placement("a", &["two", "three"]);
         offered.size_bytes = half_plus_one;
@@ -1390,6 +1412,114 @@ mod tests {
             resources: snapshot.resources.clone(),
             replicas,
         }
+    }
+
+    #[test]
+    fn a_target_with_too_little_free_space_is_not_scheduled() {
+        let mut resources = three_sites();
+        resources[1].capacity_bytes = Some(4);
+        resources[1].used_bytes = Some(0);
+        let snapshot = snapshot(resources, vec![replica("r1", "a", "one")]);
+
+        let plan = plan(
+            &policy(2),
+            &limits(10, u64::MAX),
+            &[placement("a", &["two", "three"])],
+            &snapshot,
+        )
+        .unwrap();
+
+        // "two" sorts first and would close the count deficit, but it has room
+        // for 4 bytes against a 10-byte copy, so `commit_verified_copy` would
+        // refuse it. The plan takes "three" instead.
+        let scheduled: Vec<_> = plan
+            .jobs
+            .iter()
+            .map(|job| job.resource.0.as_str())
+            .collect();
+        assert_eq!(scheduled, vec!["three"]);
+        assert!(plan.unschedulable.is_empty());
+        assert!(plan.satisfied);
+    }
+
+    #[test]
+    fn a_target_with_no_room_for_the_copy_leaves_the_deficit_visible() {
+        let mut resources = three_sites();
+        resources[1].capacity_bytes = Some(4);
+        resources[1].used_bytes = Some(0);
+        let snapshot = snapshot(resources, vec![replica("r1", "a", "one")]);
+
+        let plan = plan(
+            &policy(2),
+            &limits(10, u64::MAX),
+            &[placement("a", &["two"])],
+            &snapshot,
+        )
+        .unwrap();
+
+        // Nothing can hold the copy, so the gap is reported instead of a job
+        // that could never be committed.
+        assert!(plan.jobs.is_empty());
+        assert_eq!(
+            plan.unschedulable,
+            vec![(BlobId("a".into()), "1 of 2 verified replicas".into())]
+        );
+        assert!(!plan.satisfied);
+    }
+
+    #[test]
+    fn free_space_is_accounted_across_the_whole_plan() {
+        let mut resources = three_sites();
+        resources[2].capacity_bytes = Some(15);
+        resources[2].used_bytes = Some(0);
+        let snapshot = snapshot(
+            resources,
+            vec![replica("r1", "a", "one"), replica("r2", "b", "one")],
+        );
+
+        let plan = plan(
+            &policy(2),
+            &limits(10, u64::MAX),
+            &[placement("a", &["three"]), placement("b", &["three"])],
+            &snapshot,
+        )
+        .unwrap();
+
+        // Two 10-byte copies need 20 bytes and "three" has 15, so the lower
+        // blob id takes the room and the other's gap stays reported.
+        let scheduled: Vec<_> = plan
+            .jobs
+            .iter()
+            .map(|job| (job.blob.0.as_str(), job.resource.0.as_str()))
+            .collect();
+        assert_eq!(scheduled, vec![("a", "three")]);
+        assert_eq!(
+            plan.unschedulable,
+            vec![(BlobId("b".into()), "1 of 2 verified replicas".into())]
+        );
+        assert!(!plan.satisfied);
+    }
+
+    #[test]
+    fn unknown_capacity_is_not_treated_as_no_room() {
+        let mut resources = three_sites();
+        resources[1].capacity_bytes = None;
+        resources[1].used_bytes = None;
+        let snapshot = snapshot(resources, vec![replica("r1", "a", "one")]);
+
+        let plan = plan(
+            &policy(2),
+            &limits(10, u64::MAX),
+            &[placement("a", &["two"])],
+            &snapshot,
+        )
+        .unwrap();
+
+        // A resource that declares no capacity is not refused for it: placement
+        // makes the same call, and `free_bytes` is `None`.
+        assert_eq!(plan.jobs.len(), 1);
+        assert_eq!(plan.jobs[0].resource, ResourceId("two".into()));
+        assert!(plan.satisfied);
     }
 
     #[test]
