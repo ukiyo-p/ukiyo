@@ -234,11 +234,18 @@ fn decode_record(line: &[u8]) -> Option<JournalRecord> {
 }
 
 fn encode_field(value: &str) -> Result<String, JournalError> {
-    if value.is_empty()
-        || value
-            .bytes()
-            .any(|byte| byte == b'\t' || byte == b'\n' || byte == b'\r')
-    {
+    // Empty is the only value that cannot be stored: the decoder treats an
+    // empty field as malformed, so accepting it here would record a line that
+    // replay refuses. Tab, newline and carriage return are separators in the
+    // record; they round-trip through the escapes below. Rejecting them used
+    // to make those escapes unreachable, so a checkpoint whose name contained
+    // a tab could never be recorded.
+    //
+    // Percent is escaped first so it must precede the other escapes: the
+    // decoder reads `%25` back as `%`, so a value like `disk 95% full` round
+    // trips unchanged, and escaping `%` first keeps the escapes this function
+    // writes from being re-escaped by the later replacements.
+    if value.is_empty() {
         return Err(JournalError::InvalidTransition);
     }
     Ok(value
@@ -622,6 +629,71 @@ mod tests {
             restored.append(&path, "done", JobEvent::Finished).unwrap(),
             2
         );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_checkpoint_name_with_separators_round_trips() {
+        let path = path();
+        let mut journal = JobJournal::open(&path).unwrap();
+        journal.append(&path, "start", JobEvent::Started).unwrap();
+        let checkpoint = JobEvent::Checkpoint {
+            name: "copy\tblob\nline\rdone".into(),
+            completed: false,
+        };
+        let failed = JobEvent::Failed {
+            reason: "read timed out\r\n".into(),
+        };
+
+        journal.append(&path, "copy-1", checkpoint.clone()).unwrap();
+        journal.append(&path, "fail-1", failed.clone()).unwrap();
+
+        let restored = JobJournal::open(&path).unwrap();
+        assert_eq!(restored.records()[1].event, checkpoint);
+        assert_eq!(restored.records()[2].event, failed);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn an_empty_field_is_still_refused() {
+        let path = path();
+        let mut journal = JobJournal::open(&path).unwrap();
+        journal.append(&path, "start", JobEvent::Started).unwrap();
+        assert!(matches!(
+            journal.append(
+                &path,
+                "copy-1",
+                JobEvent::Checkpoint {
+                    name: String::new(),
+                    completed: false
+                }
+            ),
+            Err(JournalError::InvalidTransition)
+        ));
+        // The refusal wrote no record.
+        assert_eq!(JobJournal::open(&path).unwrap().records().len(), 1);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_field_with_a_percent_round_trips() {
+        let path = path();
+        let mut journal = JobJournal::open(&path).unwrap();
+        journal.append(&path, "start", JobEvent::Started).unwrap();
+        let checkpoint = JobEvent::Checkpoint {
+            name: "disk 95% full".into(),
+            completed: false,
+        };
+        let failed = JobEvent::Failed {
+            reason: "quota 100% used".into(),
+        };
+
+        journal.append(&path, "copy-1", checkpoint.clone()).unwrap();
+        journal.append(&path, "fail-1", failed.clone()).unwrap();
+
+        let restored = JobJournal::open(&path).unwrap();
+        assert_eq!(restored.records()[1].event, checkpoint);
+        assert_eq!(restored.records()[2].event, failed);
         fs::remove_file(path).unwrap();
     }
 
