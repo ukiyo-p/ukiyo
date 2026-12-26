@@ -1,5 +1,5 @@
 //! Deterministic, advisory placement planning.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use storage_model::{
     FailureDomain, FailureDomainKind, Replica, ResourceId, StorageClass, StorageResource,
@@ -121,6 +121,11 @@ fn counted_existing<'a>(
 /// can an existing replica that does not count toward durability. The plan is
 /// advisory and must be revalidated against fresh replica facts before execution.
 ///
+/// [`plan_with_hysteresis`] is the same selection with a stickiness window, so
+/// a copy that stopped counting a moment ago is not replaced until the window
+/// elapses. [`plan`] is that window at zero, which is what a caller that has
+/// not configured hysteresis asks for.
+///
 /// Each rejection reports the first applicable reason. Existing replicas take
 /// precedence, followed by durability eligibility, allowed class and known
 /// capacity. Only candidates that pass these checks reach domain selection,
@@ -130,9 +135,61 @@ pub fn plan(
     req: &PlacementRequest,
     resources: &[StorageResource],
 ) -> Result<PlacementPlan, PolicyError> {
+    plan_with_hysteresis(policy, req, resources, 0, 0).map(|planned| planned.plan)
+}
+
+/// A plan plus the replacements hysteresis is waiting out.
+///
+/// A held replacement is still owed. It is not selected, and the plan stays
+/// unsatisfied, so the window can delay a copy and cannot hide the deficit
+/// the copy would close.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HysteresisPlan {
+    pub plan: PlacementPlan,
+    /// Replacements waiting out a recently dropped replica, each naming the
+    /// resource the dropped copy sat on and the time the wait ends.
+    pub held: Vec<HeldReplacement>,
+}
+
+/// One replacement a stickiness window is not ready to schedule.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HeldReplacement {
+    /// The resource whose replica stopped counting inside the window.
+    pub dropped: ResourceId,
+    /// The earliest time a replacement for it may be selected.
+    pub eligible_at_unix: u64,
+}
+
+/// Plan placement, holding a replacement back while its predecessor is inside
+/// the stickiness window.
+///
+/// `now_unix` is the caller's clock. `stickiness_seconds` of zero disables the
+/// window, which makes this [`plan`].
+///
+/// A replica is sticky when it stopped counting inside the window: it was
+/// written at or after `now_unix - stickiness_seconds`, and it does not count
+/// toward durability now. Its replacement waits until
+/// `written + stickiness_seconds`. The wait covers a flap — a copy that is
+/// briefly unavailable, unverified or on a resource that dipped offline — so
+/// the next plan does not immediately schedule a new copy beside one that may
+/// come back.
+///
+/// The window never hides the deficit. A held replacement is reported in
+/// [`HysteresisPlan::held`] and the plan stays unsatisfied for as long as the
+/// copy is owed. A replica that has aged out of the window, or that never
+/// recorded a write, is replaced at once: there is no recent moment to wait
+/// out. A copy that still counts is not a drop, so it holds nothing back.
+pub fn plan_with_hysteresis(
+    policy: &StoragePolicy,
+    req: &PlacementRequest,
+    resources: &[StorageResource],
+    now_unix: u64,
+    stickiness_seconds: u64,
+) -> Result<HysteresisPlan, PolicyError> {
     validate(policy)?;
 
     let counted = counted_existing(policy, req, resources);
+    let held = held_replacements(req, &counted, now_unix, stickiness_seconds);
     let mut eligible = Vec::new();
     let mut rejected = Vec::new();
     let mut represented = BTreeSet::new();
@@ -166,7 +223,11 @@ pub fn plan(
     let required_replicas = req
         .target_replica_count
         .max(policy.minimum_verified_replicas);
-    let to_place = required_replicas.saturating_sub(counted.len());
+    let owed = required_replicas.saturating_sub(counted.len());
+    // One held replacement per recently dropped replica, and never more than
+    // the copies actually owed. A drop with no deficit to close holds nothing.
+    let held_count = owed.min(held.len());
+    let to_place = owed - held_count;
 
     let mut selected = Vec::new();
     for resource in eligible {
@@ -200,12 +261,57 @@ pub fn plan(
         }
     }
 
-    Ok(PlacementPlan {
-        satisfied: deficits.is_empty(),
-        rejected,
-        selected,
-        deficits,
+    Ok(HysteresisPlan {
+        plan: PlacementPlan {
+            satisfied: deficits.is_empty(),
+            rejected,
+            selected,
+            deficits,
+        },
+        held: held.into_iter().take(held_count).collect(),
     })
+}
+
+/// Replacements waiting out a replica that stopped counting inside the window.
+///
+/// A replica counts as a recent drop when it sits on a resource that is not in
+/// `counted` and its last write is strictly inside `(now - window, now]`. No
+/// recorded write means there is no moment to measure from, so the replica is
+/// replaced immediately and does not appear here. Equal inputs produce an
+/// equal list: one entry per resource, ordered by resource id, carrying the
+/// earliest time that resource's drop ages out.
+fn held_replacements(
+    req: &PlacementRequest,
+    counted: &BTreeSet<&ResourceId>,
+    now_unix: u64,
+    stickiness_seconds: u64,
+) -> Vec<HeldReplacement> {
+    if stickiness_seconds == 0 {
+        return Vec::new();
+    }
+    let window_start = now_unix.saturating_sub(stickiness_seconds);
+    let mut latest_write: BTreeMap<&ResourceId, u64> = BTreeMap::new();
+    for replica in &req.existing_replicas {
+        if counted.contains(&replica.resource) {
+            continue;
+        }
+        let Some(written) = replica.last_write_unix else {
+            continue;
+        };
+        if written > window_start && written <= now_unix {
+            let slot = latest_write.entry(&replica.resource).or_insert(written);
+            if written > *slot {
+                *slot = written;
+            }
+        }
+    }
+    latest_write
+        .into_iter()
+        .map(|(resource, written)| HeldReplacement {
+            dropped: resource.clone(),
+            eligible_at_unix: written.saturating_add(stickiness_seconds),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -219,7 +325,10 @@ mod tests {
     };
     use storage_policy::{PolicyError, PolicyStatus, StoragePolicy, evaluate};
 
-    use super::{PlacementDeficit, PlacementPlan, PlacementRequest, plan};
+    use super::{
+        HeldReplacement, PlacementDeficit, PlacementPlan, PlacementRequest, plan,
+        plan_with_hysteresis,
+    };
 
     fn online(id: &str, site: &str) -> StorageResource {
         StorageResource {
@@ -538,6 +647,118 @@ mod tests {
         let plan = plan(&policy(2), &req, &resources).unwrap();
 
         assert_eq!(selected(&plan), vec!["one"]);
+    }
+
+    #[test]
+    fn a_recently_dropped_replica_holds_its_replacement() {
+        let mut dropped = replica_on("flaky");
+        dropped.availability = AvailabilityStatus::Unavailable;
+        dropped.last_write_unix = Some(90);
+        let mut req = request(2);
+        req.existing_replicas = vec![replica_on("steady"), dropped];
+        let resources = vec![
+            online("steady", "north"),
+            online("flaky", "south"),
+            online("spare", "east"),
+        ];
+
+        let planned = plan_with_hysteresis(&policy(2), &req, &resources, 100, 30).unwrap();
+
+        assert!(
+            planned.plan.selected.is_empty(),
+            "a copy that dropped out 10s ago is inside a 30s window, so no replacement is scheduled"
+        );
+        assert_eq!(
+            planned.held,
+            vec![HeldReplacement {
+                dropped: ResourceId("flaky".into()),
+                eligible_at_unix: 120,
+            }]
+        );
+        assert!(
+            !planned.plan.satisfied,
+            "the wait must not hide the deficit"
+        );
+        assert_eq!(
+            planned.plan.deficits,
+            vec![PlacementDeficit::InsufficientReplicas {
+                required: 2,
+                planned: 1
+            }]
+        );
+    }
+
+    #[test]
+    fn a_drop_that_has_aged_out_of_the_window_is_replaced() {
+        let mut dropped = replica_on("flaky");
+        dropped.availability = AvailabilityStatus::Unavailable;
+        dropped.last_write_unix = Some(50);
+        let mut req = request(2);
+        req.existing_replicas = vec![replica_on("steady"), dropped];
+        let resources = vec![
+            online("steady", "north"),
+            online("flaky", "south"),
+            online("spare", "east"),
+        ];
+
+        let planned = plan_with_hysteresis(&policy(2), &req, &resources, 100, 30).unwrap();
+
+        assert_eq!(selected(&planned.plan), vec!["spare"]);
+        assert!(planned.held.is_empty());
+        assert!(planned.plan.satisfied);
+    }
+
+    #[test]
+    fn a_drop_with_no_recorded_write_is_replaced_immediately() {
+        let mut dropped = replica_on("flaky");
+        dropped.availability = AvailabilityStatus::Unavailable;
+        dropped.last_write_unix = None;
+        let mut req = request(2);
+        req.existing_replicas = vec![replica_on("steady"), dropped];
+        let resources = vec![
+            online("steady", "north"),
+            online("flaky", "south"),
+            online("spare", "east"),
+        ];
+
+        let planned = plan_with_hysteresis(&policy(2), &req, &resources, 100, 30).unwrap();
+
+        assert_eq!(selected(&planned.plan), vec!["spare"]);
+        assert!(planned.held.is_empty());
+    }
+
+    #[test]
+    fn a_zero_window_places_immediately() {
+        let mut dropped = replica_on("flaky");
+        dropped.availability = AvailabilityStatus::Unavailable;
+        dropped.last_write_unix = Some(99);
+        let mut req = request(2);
+        req.existing_replicas = vec![replica_on("steady"), dropped];
+        let resources = vec![
+            online("steady", "north"),
+            online("flaky", "south"),
+            online("spare", "east"),
+        ];
+
+        let immediate = plan(&policy(2), &req, &resources).unwrap();
+        let planned = plan_with_hysteresis(&policy(2), &req, &resources, 100, 0).unwrap();
+
+        assert_eq!(selected(&immediate), vec!["spare"]);
+        assert_eq!(planned.plan, immediate);
+        assert!(planned.held.is_empty());
+    }
+
+    #[test]
+    fn a_counted_replica_does_not_hold_a_replacement() {
+        let mut req = request(2);
+        req.existing_replicas = replicas_on(&["one"]);
+        let resources = vec![online("one", "north"), online("two", "south")];
+
+        let planned = plan_with_hysteresis(&policy(2), &req, &resources, 100, 30).unwrap();
+
+        assert_eq!(selected(&planned.plan), vec!["two"]);
+        assert!(planned.held.is_empty());
+        assert!(planned.plan.satisfied);
     }
 
     #[test]
