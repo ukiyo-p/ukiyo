@@ -162,13 +162,24 @@ pub fn apply_scrub(
     })
 }
 
-/// A corrupt copy the policy kept out of quarantine, and what its blob is
-/// owed as a result.
+/// A corrupt copy the policy kept out of quarantine.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WithheldQuarantine {
     pub replica: ReplicaId,
     pub blob: BlobId,
-    /// The blob's counted replicas once this copy stopped counting.
+}
+
+/// What one blob is owed after a policy-gated scrub pass.
+///
+/// Reported **once per blob**, however many of its copies the pass withheld, so
+/// a consumer sizing replacement work can sum [`BlobDeficit::replica_deficit`]
+/// across blobs without over-counting a blob that lost several copies in the
+/// same pass: the shortfall after the pass is the same whether one copy or
+/// three stopped counting.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlobDeficit {
+    pub blob: BlobId,
+    /// The blob's counted replicas once its withheld copies stopped counting.
     pub verified_replica_count: usize,
     /// How many more counted replicas the policy asks of that blob.
     pub replica_deficit: usize,
@@ -184,9 +195,11 @@ pub struct WithheldQuarantine {
 pub struct GatedScrubReport {
     /// The underlying scrub report.
     pub scrub: ScrubReport,
-    /// Corrupt replicas the policy kept out of quarantine, each naming the
-    /// replacement its blob is owed.
+    /// Corrupt replicas the policy kept out of quarantine.
     pub withheld: Vec<WithheldQuarantine>,
+    /// One entry per blob with a withheld copy, naming the replacement it is
+    /// owed.
+    pub blob_deficits: Vec<BlobDeficit>,
     /// The policy evaluated against the whole snapshot this pass produced.
     pub policy: PolicyReport,
 }
@@ -207,8 +220,8 @@ pub struct GatedScrubReport {
 /// inspection" into "this archive has one copy too few", so the pass
 /// **withholds** the quarantine instead: the copy keeps the lifecycle state it
 /// had before the scrub, stays corrupt and uncounted, and the blob's shortfall
-/// is reported in [`GatedScrubReport::withheld`] and [`GatedScrubReport::policy`]
-/// as the replacement it is owed.
+/// is reported once per blob in [`GatedScrubReport::blob_deficits`] and
+/// [`GatedScrubReport::policy`] as the replacement it is owed.
 ///
 /// A copy whose quarantine the model forbids is still reported in
 /// [`ScrubReport::deferred`], never forced either way.
@@ -257,6 +270,21 @@ pub fn apply_gated_scrub(
         withheld.push(WithheldQuarantine {
             replica: replica_id.clone(),
             blob: scrubbed.blob,
+        });
+    }
+
+    let mut blob_deficits: Vec<BlobDeficit> = Vec::new();
+    for withheld_copy in &withheld {
+        if blob_deficits
+            .iter()
+            .any(|deficit| deficit.blob == withheld_copy.blob)
+        {
+            continue;
+        }
+        let blob = blob_snapshot(&scrub.snapshot, &withheld_copy.blob);
+        let blob_report = evaluate(policy, &blob).map_err(IntegrityError::Policy)?;
+        blob_deficits.push(BlobDeficit {
+            blob: withheld_copy.blob.clone(),
             verified_replica_count: blob_report.verified_replica_count,
             replica_deficit: blob_report.replica_deficit,
         });
@@ -266,6 +294,7 @@ pub fn apply_gated_scrub(
     Ok(GatedScrubReport {
         scrub,
         withheld,
+        blob_deficits,
         policy: policy_report,
     })
 }
@@ -991,6 +1020,12 @@ mod tests {
             vec![super::WithheldQuarantine {
                 replica: id("r1"),
                 blob: BlobId("blob-a".into()),
+            }]
+        );
+        assert_eq!(
+            gated.blob_deficits,
+            vec![super::BlobDeficit {
+                blob: BlobId("blob-a".into()),
                 verified_replica_count: 1,
                 replica_deficit: 1,
             }]
@@ -1059,10 +1094,16 @@ mod tests {
             vec![super::WithheldQuarantine {
                 replica: id("a1"),
                 blob: BlobId("blob-a".into()),
-                verified_replica_count: 1,
-                replica_deficit: 1,
             }],
             "blob-a is at its minimum, blob-b still has a spare copy"
+        );
+        assert_eq!(
+            gated.blob_deficits,
+            vec![super::BlobDeficit {
+                blob: BlobId("blob-a".into()),
+                verified_replica_count: 1,
+                replica_deficit: 1,
+            }]
         );
         assert_eq!(gated.scrub.quarantined, vec![id("b1")]);
         assert_eq!(
@@ -1076,6 +1117,58 @@ mod tests {
     }
 
     #[test]
+    fn a_blob_that_loses_two_copies_is_owed_one_deficit() {
+        let snapshot = StorageSnapshot {
+            resources: vec![
+                resource("north", "north"),
+                resource("south", "south"),
+                resource("east", "east"),
+            ],
+            replicas: vec![
+                replica("r1", "blob-a", "north"),
+                replica("r2", "blob-a", "south"),
+                replica("r3", "blob-a", "east"),
+            ],
+        };
+
+        let gated = apply_gated_scrub(
+            &policy(2),
+            &snapshot,
+            &[corrupt("r1", 10), corrupt("r2", 10)],
+        )
+        .unwrap();
+
+        assert_eq!(
+            gated.withheld,
+            vec![
+                super::WithheldQuarantine {
+                    replica: id("r1"),
+                    blob: BlobId("blob-a".into()),
+                },
+                super::WithheldQuarantine {
+                    replica: id("r2"),
+                    blob: BlobId("blob-a".into()),
+                },
+            ]
+        );
+        assert_eq!(
+            gated.blob_deficits,
+            vec![super::BlobDeficit {
+                blob: BlobId("blob-a".into()),
+                verified_replica_count: 1,
+                replica_deficit: 1,
+            }],
+            "one shortfall is reported once, not once per withheld copy"
+        );
+        let summed: usize = gated
+            .blob_deficits
+            .iter()
+            .map(|deficit| deficit.replica_deficit)
+            .sum();
+        assert_eq!(summed, gated.policy.replica_deficit);
+    }
+
+    #[test]
     fn a_forbidden_quarantine_is_not_reported_as_withheld() {
         let mut snapshot = fixture();
         snapshot.replicas[0].state = ReplicaState::Writing;
@@ -1083,6 +1176,7 @@ mod tests {
         let gated = apply_gated_scrub(&policy(2), &snapshot, &[corrupt("r1", 10)]).unwrap();
 
         assert!(gated.withheld.is_empty());
+        assert!(gated.blob_deficits.is_empty());
         assert_eq!(gated.scrub.deferred.len(), 1);
         assert_eq!(
             find(&gated.scrub.snapshot, "r1").state,
