@@ -107,7 +107,8 @@ pub struct OperationStats {
     /// Calls a fault rejected before they reached the store.
     pub failures: u64,
     /// `calls` × `configured_latency`: the delay this store accounted for. It
-    /// is never slept, so a slow resource costs a test nothing.
+    /// is never slept, so a slow resource costs a test nothing. A product past
+    /// [`Duration::MAX`] stops there: a long run is still a reading.
     pub accounted_latency: Duration,
 }
 
@@ -171,7 +172,11 @@ impl SimulatedStore {
             configured_latency,
             calls,
             failures: state.failures.get(&operation).copied().unwrap_or_default(),
-            accounted_latency: configured_latency.saturating_mul(calls as u32),
+            // `Duration::saturating_mul` takes a `u32`. Casting `calls` wraps a
+            // count past `u32::MAX` (4_294_967_296 calls becomes 0), so the
+            // reading is no longer the product the field documents. Fold the
+            // full `u64` count and stop at `Duration::MAX`.
+            accounted_latency: accounted_latency(configured_latency, calls),
         }
     }
 
@@ -232,6 +237,23 @@ fn reject(
 /// Counts one call the store served, whatever it decided about it.
 fn serve(state: &mut StoreState, operation: Operation) {
     *state.calls.entry(operation).or_default() += 1;
+}
+
+/// `calls` × `per_call`, saturating at [`Duration::MAX`].
+///
+/// [`Duration::saturating_mul`] multiplies by a `u32`. A count past that width
+/// cannot be passed through it: the cast wraps, and `u32::MAX + 1` calls would
+/// account as zero. The total is a reading, so a product past
+/// [`Duration::MAX`] stops there.
+fn accounted_latency(per_call: Duration, calls: u64) -> Duration {
+    let mut remaining = calls;
+    let mut total = Duration::ZERO;
+    while remaining > 0 && total < Duration::MAX {
+        let chunk = u32::try_from(remaining).unwrap_or(u32::MAX);
+        total = total.saturating_add(per_call.saturating_mul(chunk));
+        remaining -= u64::from(chunk);
+    }
+    total
 }
 
 /// A backend handle over one [`SimulatedStore`].
@@ -555,6 +577,30 @@ mod tests {
             Duration::ZERO,
             "an operation with no configured latency accounts none"
         );
+    }
+
+    #[test]
+    fn a_call_count_past_u32_max_is_still_multiplied() {
+        let store = SimulatedStore::new();
+        store.set_latency(Operation::Get, Duration::from_secs(1));
+        // One more call than `u32::MAX`. `calls as u32` wraps that to 0, so
+        // the old reading was `Duration::ZERO` for a run that took 2^32 seconds.
+        let calls = u64::from(u32::MAX) + 1;
+        store.state.borrow_mut().calls.insert(Operation::Get, calls);
+
+        let stats = store.stats(Operation::Get);
+
+        assert_eq!(stats.calls, calls);
+        assert_eq!(stats.accounted_latency, Duration::from_secs(calls));
+    }
+
+    #[test]
+    fn a_product_past_duration_max_saturates() {
+        let store = SimulatedStore::new();
+        store.set_latency(Operation::Put, Duration::MAX);
+        store.state.borrow_mut().calls.insert(Operation::Put, 2);
+
+        assert_eq!(store.stats(Operation::Put).accounted_latency, Duration::MAX);
     }
 
     #[test]
