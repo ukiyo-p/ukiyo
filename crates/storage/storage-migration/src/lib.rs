@@ -15,8 +15,13 @@
 //! [`MigrationJob`].
 
 mod drain;
+mod reconcile;
 
 pub use drain::{DrainError, DrainPlan, mark_draining, plan_drain, retire_resource};
+pub use reconcile::{
+    MissingPayload, ReconcileError, ReconcileReport, ResourceInventory, SizeMismatch,
+    UntrackedPayload, reconcile,
+};
 
 use storage_core::transition_allowed;
 use storage_model::{
