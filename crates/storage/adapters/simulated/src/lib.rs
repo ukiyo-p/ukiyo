@@ -246,6 +246,12 @@ fn serve(state: &mut StoreState, operation: Operation) {
 /// account as zero. The total is a reading, so a product past
 /// [`Duration::MAX`] stops there.
 fn accounted_latency(per_call: Duration, calls: u64) -> Duration {
+    // The product is zero whatever the count, so a zero delay must not walk the
+    // count: a call count past `u32::MAX` would fold billions of times for a
+    // total already known.
+    if per_call.is_zero() {
+        return Duration::ZERO;
+    }
     let mut remaining = calls;
     let mut total = Duration::ZERO;
     while remaining > 0 && total < Duration::MAX {
@@ -364,7 +370,7 @@ mod tests {
     use storage_backend::{BackendError, BlobBackend, VerificationOutcome};
     use storage_model::BlobId;
 
-    use super::{Fault, Operation, OperationStats, SimulatedStore};
+    use super::{Fault, Operation, OperationStats, SimulatedStore, accounted_latency};
 
     fn blob(name: &str) -> BlobId {
         BlobId(name.into())
@@ -592,6 +598,17 @@ mod tests {
 
         assert_eq!(stats.calls, calls);
         assert_eq!(stats.accounted_latency, Duration::from_secs(calls));
+    }
+
+    #[test]
+    fn a_zero_per_call_delay_accounts_nothing_however_many_calls() {
+        // The full representable count: folding it without the zero check is
+        // 2^32 passes, which is how this reading hangs instead of answering.
+        assert_eq!(
+            accounted_latency(Duration::ZERO, u64::MAX),
+            Duration::ZERO,
+            "a zero delay is zero however many calls are counted"
+        );
     }
 
     #[test]
