@@ -197,8 +197,13 @@ pub struct GatedScrubReport {
     pub scrub: ScrubReport,
     /// Corrupt replicas the policy kept out of quarantine.
     pub withheld: Vec<WithheldQuarantine>,
-    /// One entry per blob with a withheld copy, naming the replacement it is
-    /// owed.
+    /// Copies that were already `Quarantined` before the pass, with the blob
+    /// they belong to. They are damaged and uncounted like a withheld copy, but
+    /// the policy did not withhold anything here: the operator had set the copy
+    /// aside already, so it is not a stored copy the gate kept in place.
+    pub already_quarantined: Vec<(ReplicaId, BlobId)>,
+    /// One entry per blob that has a withheld copy or a copy already in
+    /// quarantine, naming the replacement it is owed.
     pub blob_deficits: Vec<BlobDeficit>,
     /// The policy evaluated against the whole snapshot this pass produced.
     pub policy: PolicyReport,
@@ -223,6 +228,12 @@ pub struct GatedScrubReport {
 /// is reported once per blob in [`GatedScrubReport::blob_deficits`] and
 /// [`GatedScrubReport::policy`] as the replacement it is owed.
 ///
+/// A copy that was **already** `Quarantined` before the pass is not withheld by
+/// the gate: it is listed in [`GatedScrubReport::already_quarantined`] instead,
+/// so a consumer reading `withheld` does not mistake a copy already set aside
+/// for a stored one the policy kept in place. Such a copy still leaves its blob
+/// short, so that blob's replacement is owed in [`GatedScrubReport::blob_deficits`].
+///
 /// A copy whose quarantine the model forbids is still reported in
 /// [`ScrubReport::deferred`], never forced either way.
 pub fn apply_gated_scrub(
@@ -232,6 +243,7 @@ pub fn apply_gated_scrub(
 ) -> Result<GatedScrubReport, IntegrityError> {
     let mut scrub = apply_scrub(snapshot, observations)?;
     let mut withheld = Vec::new();
+    let mut already_quarantined = Vec::new();
 
     for replica_id in &scrub.corrupt {
         let Some(scrubbed) = scrub
@@ -258,6 +270,14 @@ pub fn apply_gated_scrub(
         else {
             continue;
         };
+        // A copy the operator had already set aside is not a quarantine this
+        // policy refused: it is already quarantined, so reporting it as withheld
+        // would claim it is a stored copy the policy kept in place.
+        if before.state == ReplicaState::Quarantined {
+            scrub.quarantined.retain(|id| id != replica_id);
+            already_quarantined.push((replica_id.clone(), scrubbed.blob));
+            continue;
+        }
         if let Some(held) = scrub
             .snapshot
             .replicas
@@ -274,17 +294,21 @@ pub fn apply_gated_scrub(
     }
 
     let mut blob_deficits: Vec<BlobDeficit> = Vec::new();
-    for withheld_copy in &withheld {
+    for withheld_copy in withheld
+        .iter()
+        .map(|held| &held.blob)
+        .chain(already_quarantined.iter().map(|(_, blob)| blob))
+    {
         if blob_deficits
             .iter()
-            .any(|deficit| deficit.blob == withheld_copy.blob)
+            .any(|deficit| &deficit.blob == withheld_copy)
         {
             continue;
         }
-        let blob = blob_snapshot(&scrub.snapshot, &withheld_copy.blob);
+        let blob = blob_snapshot(&scrub.snapshot, withheld_copy);
         let blob_report = evaluate(policy, &blob).map_err(IntegrityError::Policy)?;
         blob_deficits.push(BlobDeficit {
-            blob: withheld_copy.blob.clone(),
+            blob: withheld_copy.clone(),
             verified_replica_count: blob_report.verified_replica_count,
             replica_deficit: blob_report.replica_deficit,
         });
@@ -294,6 +318,7 @@ pub fn apply_gated_scrub(
     Ok(GatedScrubReport {
         scrub,
         withheld,
+        already_quarantined,
         blob_deficits,
         policy: policy_report,
     })
@@ -1166,6 +1191,36 @@ mod tests {
             .map(|deficit| deficit.replica_deficit)
             .sum();
         assert_eq!(summed, gated.policy.replica_deficit);
+    }
+
+    #[test]
+    fn a_copy_already_in_quarantine_is_not_reported_as_withheld() {
+        let mut snapshot = fixture();
+        snapshot.replicas[1].state = ReplicaState::Quarantined;
+
+        let gated = apply_gated_scrub(&policy(2), &snapshot, &[corrupt("r2", 10)]).unwrap();
+
+        assert!(
+            gated.withheld.is_empty(),
+            "the policy did not keep a copy already in quarantine out of it"
+        );
+        assert_eq!(
+            gated.already_quarantined,
+            vec![(id("r2"), BlobId("blob-a".into()))]
+        );
+        assert_eq!(
+            find(&gated.scrub.snapshot, "r2").state,
+            ReplicaState::Quarantined
+        );
+        assert_eq!(
+            gated.blob_deficits,
+            vec![super::BlobDeficit {
+                blob: BlobId("blob-a".into()),
+                verified_replica_count: 1,
+                replica_deficit: 1,
+            }],
+            "a copy set aside already still leaves its blob short"
+        );
     }
 
     #[test]
