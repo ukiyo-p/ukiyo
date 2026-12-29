@@ -107,7 +107,8 @@ pub struct OperationStats {
     /// Calls a fault rejected before they reached the store.
     pub failures: u64,
     /// `calls` × `configured_latency`: the delay this store accounted for. It
-    /// is never slept, so a slow resource costs a test nothing.
+    /// is never slept, so a slow resource costs a test nothing. A product past
+    /// [`Duration::MAX`] stops there: a long run is still a reading.
     pub accounted_latency: Duration,
 }
 
@@ -171,7 +172,11 @@ impl SimulatedStore {
             configured_latency,
             calls,
             failures: state.failures.get(&operation).copied().unwrap_or_default(),
-            accounted_latency: configured_latency.saturating_mul(calls as u32),
+            // `Duration::saturating_mul` takes a `u32`. Casting `calls` wraps a
+            // count past `u32::MAX` (4_294_967_296 calls becomes 0), so the
+            // reading is no longer the product the field documents. Fold the
+            // full `u64` count and stop at `Duration::MAX`.
+            accounted_latency: accounted_latency(configured_latency, calls),
         }
     }
 
@@ -232,6 +237,31 @@ fn reject(
 /// Counts one call the store served, whatever it decided about it.
 fn serve(state: &mut StoreState, operation: Operation) {
     *state.calls.entry(operation).or_default() += 1;
+}
+
+/// `calls` × `per_call`, saturating at [`Duration::MAX`].
+///
+/// [`Duration::saturating_mul`] multiplies by a `u32`. A count past that width
+/// cannot be passed through it: the cast wraps, and `u32::MAX + 1` calls would
+/// account as zero. The total is a reading, so a product past
+/// [`Duration::MAX`] stops there.
+///
+/// The product is taken in `u128` nanoseconds in one step, so it costs the
+/// same whatever the count: a tiny delay with a count past `u32::MAX` answers
+/// instead of folding the count down.
+fn accounted_latency(per_call: Duration, calls: u64) -> Duration {
+    const NANOS_PER_SEC: u128 = 1_000_000_000;
+    let product = per_call.as_nanos().saturating_mul(u128::from(calls));
+    let cap = (Duration::MAX.as_secs() as u128)
+        .saturating_mul(NANOS_PER_SEC)
+        .saturating_add(u128::from(Duration::MAX.subsec_nanos()));
+    if product >= cap {
+        return Duration::MAX;
+    }
+    Duration::new(
+        (product / NANOS_PER_SEC) as u64,
+        (product % NANOS_PER_SEC) as u32,
+    )
 }
 
 /// A backend handle over one [`SimulatedStore`].
@@ -342,7 +372,7 @@ mod tests {
     use storage_backend::{BackendError, BlobBackend, VerificationOutcome};
     use storage_model::BlobId;
 
-    use super::{Fault, Operation, OperationStats, SimulatedStore};
+    use super::{Fault, Operation, OperationStats, SimulatedStore, accounted_latency};
 
     fn blob(name: &str) -> BlobId {
         BlobId(name.into())
@@ -555,6 +585,63 @@ mod tests {
             Duration::ZERO,
             "an operation with no configured latency accounts none"
         );
+    }
+
+    #[test]
+    fn a_call_count_past_u32_max_is_still_multiplied() {
+        let store = SimulatedStore::new();
+        store.set_latency(Operation::Get, Duration::from_secs(1));
+        // One more call than `u32::MAX`. `calls as u32` wraps that to 0, so
+        // the old reading was `Duration::ZERO` for a run that took 2^32 seconds.
+        let calls = u64::from(u32::MAX) + 1;
+        store.state.borrow_mut().calls.insert(Operation::Get, calls);
+
+        let stats = store.stats(Operation::Get);
+
+        assert_eq!(stats.calls, calls);
+        assert_eq!(stats.accounted_latency, Duration::from_secs(calls));
+    }
+
+    #[test]
+    fn a_zero_per_call_delay_accounts_nothing_however_many_calls() {
+        // The full representable count: folding it without the zero check is
+        // 2^32 passes, which is how this reading hangs instead of answering.
+        assert_eq!(
+            accounted_latency(Duration::ZERO, u64::MAX),
+            Duration::ZERO,
+            "a zero delay is zero however many calls are counted"
+        );
+    }
+
+    #[test]
+    fn a_tiny_delay_with_a_full_count_answers_in_one_step() {
+        // 1ns × (2^64 - 1) is a representable total of about 584 years, but
+        // folding the count a `u32` at a time is 2^32 passes, so this reading
+        // hangs rather than answers.
+        assert_eq!(
+            accounted_latency(Duration::from_nanos(1), u64::MAX),
+            Duration::new(18_446_744_073, 709_551_615),
+            "every call at 1ns is one nanosecond of accounted latency"
+        );
+        assert_eq!(
+            accounted_latency(Duration::from_secs(1), u64::MAX),
+            Duration::from_secs(u64::MAX),
+            "one second per call for the full count is inside the range"
+        );
+        assert_eq!(
+            accounted_latency(Duration::MAX, 2),
+            Duration::MAX,
+            "a product past the representable range stops at the maximum"
+        );
+    }
+
+    #[test]
+    fn a_product_past_duration_max_saturates() {
+        let store = SimulatedStore::new();
+        store.set_latency(Operation::Put, Duration::MAX);
+        store.state.borrow_mut().calls.insert(Operation::Put, 2);
+
+        assert_eq!(store.stats(Operation::Put).accounted_latency, Duration::MAX);
     }
 
     #[test]
