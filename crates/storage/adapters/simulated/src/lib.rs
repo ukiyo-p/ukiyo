@@ -245,21 +245,23 @@ fn serve(state: &mut StoreState, operation: Operation) {
 /// cannot be passed through it: the cast wraps, and `u32::MAX + 1` calls would
 /// account as zero. The total is a reading, so a product past
 /// [`Duration::MAX`] stops there.
+///
+/// The product is taken in `u128` nanoseconds in one step, so it costs the
+/// same whatever the count: a tiny delay with a count past `u32::MAX` answers
+/// instead of folding the count down.
 fn accounted_latency(per_call: Duration, calls: u64) -> Duration {
-    // The product is zero whatever the count, so a zero delay must not walk the
-    // count: a call count past `u32::MAX` would fold billions of times for a
-    // total already known.
-    if per_call.is_zero() {
-        return Duration::ZERO;
+    const NANOS_PER_SEC: u128 = 1_000_000_000;
+    let product = per_call.as_nanos().saturating_mul(u128::from(calls));
+    let cap = (Duration::MAX.as_secs() as u128)
+        .saturating_mul(NANOS_PER_SEC)
+        .saturating_add(u128::from(Duration::MAX.subsec_nanos()));
+    if product >= cap {
+        return Duration::MAX;
     }
-    let mut remaining = calls;
-    let mut total = Duration::ZERO;
-    while remaining > 0 && total < Duration::MAX {
-        let chunk = u32::try_from(remaining).unwrap_or(u32::MAX);
-        total = total.saturating_add(per_call.saturating_mul(chunk));
-        remaining -= u64::from(chunk);
-    }
-    total
+    Duration::new(
+        (product / NANOS_PER_SEC) as u64,
+        (product % NANOS_PER_SEC) as u32,
+    )
 }
 
 /// A backend handle over one [`SimulatedStore`].
@@ -608,6 +610,28 @@ mod tests {
             accounted_latency(Duration::ZERO, u64::MAX),
             Duration::ZERO,
             "a zero delay is zero however many calls are counted"
+        );
+    }
+
+    #[test]
+    fn a_tiny_delay_with_a_full_count_answers_in_one_step() {
+        // 1ns × (2^64 - 1) is a representable total of about 584 years, but
+        // folding the count a `u32` at a time is 2^32 passes, so this reading
+        // hangs rather than answers.
+        assert_eq!(
+            accounted_latency(Duration::from_nanos(1), u64::MAX),
+            Duration::new(18_446_744_073, 709_551_615),
+            "every call at 1ns is one nanosecond of accounted latency"
+        );
+        assert_eq!(
+            accounted_latency(Duration::from_secs(1), u64::MAX),
+            Duration::from_secs(u64::MAX),
+            "one second per call for the full count is inside the range"
+        );
+        assert_eq!(
+            accounted_latency(Duration::MAX, 2),
+            Duration::MAX,
+            "a product past the representable range stops at the maximum"
         );
     }
 
