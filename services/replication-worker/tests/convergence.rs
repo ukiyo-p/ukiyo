@@ -625,6 +625,116 @@ fn an_unreadable_source_moves_to_the_next_trusted_copy() {
 }
 
 #[test]
+fn a_truncated_source_moves_to_the_next_trusted_copy() {
+    let nodes: BTreeMap<ResourceId, SimulatedStore> = three_sites()
+        .into_iter()
+        .map(|resource| {
+            let id = resource.id.clone();
+            (id, SimulatedStore::new())
+        })
+        .collect();
+    let cluster = Cluster(nodes);
+    let mut snapshot = empty_snapshot();
+    seed(&mut snapshot, &cluster, "one");
+    seed(&mut snapshot, &cluster, "two");
+    let policy = StoragePolicy {
+        minimum_verified_replicas: 3,
+        required_domain_kinds: vec![FailureDomainKind::Site],
+        allowed_classes: None,
+    };
+    cluster
+        .store(&resource_id("one"))
+        .corrupt(&blob_id(), &PAYLOAD[..PAYLOAD.len() - 4])
+        .expect("the first source holds the payload the pass will read");
+    let replication = replication();
+    let execution = execution();
+    let placements = placements();
+    let path = journal_path("source-truncated");
+
+    let report = Worker {
+        policy: &policy,
+        replication: &replication,
+        execution: &execution,
+        placements: &placements,
+    }
+    .run(NOW, &mut snapshot, &cluster, &path)
+    .unwrap();
+
+    assert!(matches!(report.executed[0].1, JobOutcome::Committed { .. }));
+    assert_eq!(verified(&snapshot), 3);
+    assert_eq!(
+        cluster
+            .store(&resource_id("two"))
+            .stats(Operation::Get)
+            .calls,
+        1,
+        "the copy that counts was read from the source holding the planned length"
+    );
+    assert_eq!(
+        stored(&cluster, "one"),
+        vec![(BLOB.to_string(), (PAYLOAD.len() - 4) as u64)],
+        "the damaged source keeps its bytes; they were read, not rewritten"
+    );
+}
+
+#[test]
+fn a_refusal_names_the_source_whose_length_disagreed() {
+    let nodes: BTreeMap<ResourceId, SimulatedStore> = three_sites()
+        .into_iter()
+        .map(|resource| {
+            let id = resource.id.clone();
+            (id, SimulatedStore::new())
+        })
+        .collect();
+    let cluster = Cluster(nodes);
+    let mut snapshot = empty_snapshot();
+    seed(&mut snapshot, &cluster, "one");
+    seed(&mut snapshot, &cluster, "two");
+    let policy = StoragePolicy {
+        minimum_verified_replicas: 3,
+        required_domain_kinds: vec![FailureDomainKind::Site],
+        allowed_classes: None,
+    };
+    for resource in ["one", "two"] {
+        cluster
+            .store(&resource_id(resource))
+            .corrupt(&blob_id(), &PAYLOAD[..PAYLOAD.len() - 4])
+            .expect("every source holds a payload the pass will read");
+    }
+    let replication = replication();
+    let execution = execution();
+    let placements = placements();
+    let path = journal_path("source-truncated-everywhere");
+
+    let report = Worker {
+        policy: &policy,
+        replication: &replication,
+        execution: &execution,
+        placements: &placements,
+    }
+    .run(NOW, &mut snapshot, &cluster, &path)
+    .unwrap();
+
+    assert_eq!(
+        report.executed[0].1,
+        JobOutcome::Refused {
+            reason: Refusal::SourceSizeDisagrees {
+                blob: blob_id(),
+                source: resource_id("one"),
+                planned_bytes: PAYLOAD.len() as u64,
+                read_bytes: (PAYLOAD.len() - 4) as u64,
+            }
+        },
+        "the refusal names the first source that disagreed, so the operator can find it"
+    );
+    assert_eq!(verified(&snapshot), 2, "no copy was recorded");
+    assert!(
+        !holds(&cluster, "three"),
+        "a pass that could not read the planned bytes wrote nothing"
+    );
+}
+
+#[test]
 fn a_limit_holds_a_copy_back_without_cancelling_it() {
     let (cluster, mut snapshot) = owed(|_| SimulatedStore::new());
     let path = journal_path("paused");

@@ -79,6 +79,7 @@ pub enum Refusal {
     /// Recording it would put a size in the ledger the payload does not have.
     SourceSizeDisagrees {
         blob: BlobId,
+        source: ResourceId,
         planned_bytes: u64,
         read_bytes: u64,
     },
@@ -500,9 +501,12 @@ impl Worker<'_> {
     ///
     /// Candidates are ordered by resource then replica identifier so a pass
     /// reads the same source every time it sees the same facts. A source that
-    /// cannot be read moves on to the next one; a source that reads back a
-    /// length the plan did not budget is refused rather than copied, because the
-    /// commit would record the planned size, not the one found.
+    /// cannot be read, or that reads back a length the plan did not budget,
+    /// moves on to the next one: neither is copied, because the commit would
+    /// record the planned size rather than the one found, but another trusted
+    /// copy may still hold the right bytes. When no candidate answers, the
+    /// first length disagreement is reported rather than the last unreadable
+    /// source, because it names a copy that is damaged rather than out of reach.
     fn read_source<S: Stores>(
         &self,
         job: &ReplicationJob,
@@ -525,16 +529,15 @@ impl Worker<'_> {
                 .then_with(|| left.id.cmp(&right.id))
         });
         let mut unreadable: Option<String> = None;
+        let mut disagreed: Option<(ResourceId, u64)> = None;
         for candidate in candidates {
             match stores.backend(&candidate.resource).get(&job.blob) {
                 Ok(payload) => {
                     let read_bytes = payload.len() as u64;
                     if read_bytes != job.size_bytes {
-                        return Err(Refusal::SourceSizeDisagrees {
-                            blob: job.blob.clone(),
-                            planned_bytes: job.size_bytes,
-                            read_bytes,
-                        });
+                        disagreed =
+                            disagreed.or_else(|| Some((candidate.resource.clone(), read_bytes)));
+                        continue;
                     }
                     return Ok(payload);
                 }
@@ -542,6 +545,14 @@ impl Worker<'_> {
                     unreadable = Some(format!("{}: {error}", candidate.resource.0));
                 }
             }
+        }
+        if let Some((source, read_bytes)) = disagreed {
+            return Err(Refusal::SourceSizeDisagrees {
+                blob: job.blob.clone(),
+                source,
+                planned_bytes: job.size_bytes,
+                read_bytes,
+            });
         }
         Err(Refusal::SourceUnreadable {
             reason: unreadable.unwrap_or_else(|| "no source could be read".to_string()),
