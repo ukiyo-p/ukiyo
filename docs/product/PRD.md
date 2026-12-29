@@ -1,3 +1,17 @@
+---
+format: OKF-1
+id: ukiyo-prd
+version: 1
+status: proposed
+created: 2026-11-29
+updated: 2026-12-29T17:50:00Z
+author: AI-generated (Grok)
+generator: Grok Build
+human_reviewed: false
+reviewer: null
+review_date: null
+---
+
 # Product Requirements Document
 
 ## Vision
@@ -38,5 +52,7 @@ Client-side key operations; per-object random DEKs; versioned key wrapping; fres
 - REQ-STO-011: safe drain and retirement.
 - REQ-STO-012: exportable inventory and recovery metadata.
 
+The first storage provider is an S3-compatible object store. Local filesystem and simulated backends are development and test adapters. A later provider must use an independent failure domain.
+
 ## Initial acceptance
-Local backend contract tests; simulated fault/latency backend; deterministic planning; failures never reduce verified replica count; interrupted migrations reconcile; corrupt copies quarantine; documented restore drills.
+Local backend contract tests; simulated fault/latency backend; deterministic planning; failures never reduce verified replica count; interrupted migrations reconcile; corrupt copies quarantine; documented restore drills. The first provider adapter targets an S3-compatible object store.

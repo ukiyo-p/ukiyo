@@ -1,6 +1,22 @@
+---
+format: OKF-1
+id: ukiyo-architecture-overview
+version: 1
+status: proposed
+created: 2026-11-29
+updated: 2026-12-29T17:50:00Z
+author: AI-generated (Grok)
+generator: Grok Build
+human_reviewed: false
+reviewer: null
+review_date: null
+---
+
 # Architecture Overview
 
 Proposed components: clients (mobile/web), Rust API (candidate Axum/Tokio), PostgreSQL, encrypted object storage, media and storage workers, shared crypto/protocol/archive/storage crates.
+
+The first storage provider is an S3-compatible object store. Local filesystem and simulated backends are development and test adapters, not that provider.
 
 Clients perform sensitive key operations. Server/workers handle encrypted payloads and authorized metadata. Adapters expose backend operations; resource and policy layers control placement.
 

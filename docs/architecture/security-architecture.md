@@ -1,3 +1,17 @@
+---
+format: OKF-1
+id: ukiyo-security-architecture
+version: 1
+status: proposed
+created: 2026-11-29
+updated: 2026-12-29T17:50:00Z
+author: AI-generated (Grok)
+generator: Grok Build
+human_reviewed: false
+reviewer: null
+review_date: null
+---
+
 # Security Architecture (Draft)
 
 Conceptual hierarchy: account root material and device keys; personal vault keys; shared album keys and epochs; random per-object DEKs; authenticated key envelopes. One ciphertext may be referenced by multiple authorized contexts.
