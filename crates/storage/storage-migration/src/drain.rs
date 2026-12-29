@@ -7,19 +7,24 @@
 //! [`crate::MigrationJob`], which revalidates against the live snapshot before
 //! it changes anything.
 //!
-//! Two rules keep a drain from costing durability. A plan is refused unless the
-//! end state it simulates satisfies the policy outright, so a resource whose
+//! Three rules keep a drain from costing durability. A plan is refused unless
+//! the end state it simulates satisfies the policy outright, so a resource whose
 //! copies have nowhere compliant to go is never emptied in the first place. And
 //! a copy that cannot seed a migration halts the plan instead of being skipped,
 //! because skipping it would leave that blob with fewer copies than required.
+//! A destination must also add failure-domain diversity rather than co-locating
+//! a copy with its sibling, which the policy evaluation cannot see on its own.
 
 use std::collections::BTreeSet;
 
 use storage_model::{
-    BlobId, Replica, ReplicaId, ReplicaState, ResourceHealth, ResourceId, StorageResource,
-    StorageSnapshot,
+    BlobId, FailureDomain, Replica, ReplicaId, ReplicaState, ResourceHealth, ResourceId,
+    StorageResource, StorageSnapshot,
 };
-use storage_policy::{PolicyError, PolicyReport, PolicyStatus, StoragePolicy, evaluate, validate};
+use storage_policy::{
+    PolicyError, PolicyReport, PolicyStatus, StoragePolicy, counts_toward_durability, evaluate,
+    validate,
+};
 
 use crate::{MigrationPlan, migratable};
 
@@ -263,8 +268,68 @@ fn refusal(
     {
         Some("insufficient known capacity".into())
     } else {
-        None
+        domain_conflict(policy, simulated, source, resource)
     }
+}
+
+/// The failure domains this blob's other counted copies already occupy.
+///
+/// A domain is represented when an eligible copy of the same blob sits on a
+/// resource that may hold it: the same test `storage_policy::evaluate` uses to
+/// count a replica. The copy being moved is excluded, because its own domain is
+/// the one the drain is emptying and it will not be there once the plan runs.
+fn represented_domains(
+    policy: &StoragePolicy,
+    simulated: &StorageSnapshot,
+    source: &Replica,
+) -> BTreeSet<FailureDomain> {
+    simulated
+        .replicas
+        .iter()
+        .filter(|replica| replica.blob == source.blob && replica.id != source.id)
+        .filter(|replica| counts_toward_durability(replica))
+        .filter_map(|replica| {
+            simulated
+                .resources
+                .iter()
+                .find(|resource| resource.id == replica.resource)
+        })
+        .filter(|resource| resource.eligible_for_durability())
+        .filter(|resource| {
+            policy
+                .allowed_classes
+                .as_ref()
+                .is_none_or(|classes| classes.contains(&resource.class))
+        })
+        .flat_map(|resource| resource.domains.iter().cloned())
+        .collect()
+}
+
+/// A required failure-domain kind the destination is missing or duplicates.
+///
+/// `storage_policy::evaluate` counts a kind as represented once any eligible
+/// copy carries it, so it cannot see two copies sharing one value: emptying a
+/// resource into a single site would leave the archive dependent on that site
+/// while the report still read `Compliant`. Placement refuses such a candidate
+/// outright, and a drain that moved a copy there would weaken exactly what
+/// placement protects. Missing domain data is not diversity here either.
+fn domain_conflict(
+    policy: &StoragePolicy,
+    simulated: &StorageSnapshot,
+    source: &Replica,
+    resource: &StorageResource,
+) -> Option<String> {
+    let represented = represented_domains(policy, simulated, source);
+    policy.required_domain_kinds.iter().find_map(|kind| {
+        match resource.domains.iter().find(|domain| domain.kind == *kind) {
+            None => Some(format!("missing required failure domain {kind:?}")),
+            Some(declared) if represented.contains(declared) => Some(format!(
+                "failure domain {kind:?}={} already represented",
+                declared.value
+            )),
+            Some(_) => None,
+        }
+    })
 }
 
 /// A second copy of one blob on one resource adds no durability, so a resource
@@ -646,6 +711,119 @@ mod tests {
                 ],
             })
         );
+    }
+
+    #[test]
+    fn a_destination_in_an_already_represented_domain_is_refused() {
+        // `one` (north) is drained; `two` (south) holds the sibling copy of the
+        // same blob. `same` is in south too, so moving the copy there would
+        // leave both copies dependent on one site while the policy report still
+        // read Compliant — placement refuses that candidate outright.
+        let mut snapshot = StorageSnapshot {
+            resources: vec![
+                resource("one", "north"),
+                resource("two", "south"),
+                resource("same", "south"),
+            ],
+            replicas: vec![
+                verified("one:a", "blob-a", "one"),
+                verified("two:a", "blob-a", "two"),
+            ],
+        };
+        mark_draining(&mut snapshot, &id("one")).unwrap();
+
+        assert_eq!(
+            drain(&snapshot, &[id("same")]),
+            Err(DrainError::NoDestination {
+                replica: replica_id("one:a"),
+                rejected: vec![(
+                    id("same"),
+                    "failure domain Site=south already represented".into()
+                )],
+            })
+        );
+        assert_eq!(
+            evaluate(&policy(2), &snapshot).unwrap().status,
+            PolicyStatus::Deficit,
+            "the draining copy no longer counts, so the drain has a deficit to close"
+        );
+    }
+
+    #[test]
+    fn a_destination_without_the_required_domain_does_not_count_as_diversity() {
+        let mut snapshot = StorageSnapshot {
+            resources: vec![
+                resource("one", "north"),
+                resource("two", "south"),
+                resource("bare", "nowhere"),
+            ],
+            replicas: vec![
+                verified("one:a", "blob-a", "one"),
+                verified("two:a", "blob-a", "two"),
+            ],
+        };
+        resource_mut(&mut snapshot, "bare").domains = BTreeSet::new();
+        mark_draining(&mut snapshot, &id("one")).unwrap();
+
+        assert_eq!(
+            drain(&snapshot, &[id("bare")]),
+            Err(DrainError::NoDestination {
+                replica: replica_id("one:a"),
+                rejected: vec![(id("bare"), "missing required failure domain Site".into())],
+            })
+        );
+    }
+
+    #[test]
+    fn two_copies_of_one_blob_leaving_together_land_in_different_domains() {
+        // Both copies sit on the drained resource, so each needs a new home.
+        // The first takes the free domain; the second is pushed to the other
+        // one instead of joining the copy that just moved.
+        let mut snapshot = StorageSnapshot {
+            resources: vec![
+                resource("one", "north"),
+                resource("two", "south"),
+                resource("three", "east"),
+            ],
+            replicas: vec![
+                verified("one:a", "blob-a", "one"),
+                verified("one:b", "blob-a", "one"),
+            ],
+        };
+        mark_draining(&mut snapshot, &id("one")).unwrap();
+
+        let plan = drain(&snapshot, &[id("two"), id("three")]).unwrap();
+        assert_eq!(
+            plan.migrations
+                .iter()
+                .map(|migration| migration.destination.clone())
+                .collect::<Vec<_>>(),
+            vec![id("three"), id("two")],
+            "the two copies take different sites rather than sharing one"
+        );
+    }
+
+    #[test]
+    fn a_domain_only_the_departing_copy_holds_is_free_for_the_destination() {
+        // `same` is in north with the copy being moved, but that copy is the
+        // one leaving: once the drain finishes nothing is left in north, so the
+        // domain the source occupied is a legitimate home for its replacement.
+        let mut snapshot = StorageSnapshot {
+            resources: vec![
+                resource("one", "north"),
+                resource("two", "south"),
+                resource("same", "north"),
+            ],
+            replicas: vec![
+                verified("one:a", "blob-a", "one"),
+                verified("two:a", "blob-a", "two"),
+            ],
+        };
+        mark_draining(&mut snapshot, &id("one")).unwrap();
+
+        let plan = drain(&snapshot, &[id("same")]).unwrap();
+        assert_eq!(plan.migrations.len(), 1);
+        assert_eq!(plan.migrations[0].destination, id("same"));
     }
 
     #[test]
