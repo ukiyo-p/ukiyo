@@ -7,6 +7,7 @@ members = [
   "crates/storage/storage-scheduler", "crates/storage/storage-replication",
   "crates/storage/storage-integrity", "crates/storage/storage-migration",
   "crates/storage/storage-backend", "crates/storage/storage-contract",
+  "crates/storage/storage-export",
   "crates/storage/adapters/local-fs", "crates/storage/adapters/simulated",
 ]
 
