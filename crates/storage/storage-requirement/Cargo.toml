@@ -1,0 +1,15 @@
+[package]
+name = "storage_requirement"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+storage_model = { path = "../storage-model" }
+storage_policy = { path = "../storage-policy" }
+
+[dev-dependencies]
+storage_integrity = { path = "../storage-integrity" }
+storage_migration = { path = "../storage-migration" }
+storage_replication = { path = "../storage-replication" }
+storage_scheduler = { path = "../storage-scheduler" }
