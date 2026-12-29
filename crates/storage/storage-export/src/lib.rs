@@ -282,7 +282,7 @@ impl ExportDocument {
                     expect_fields(&fields, 4, number)?;
                     let resource = ResourceId(decode_field(fields[1], number)?);
                     let domain = FailureDomain {
-                        kind: domain_kind_from_tag(fields[2], number)?,
+                        kind: domain_kind_from_tag(&decode_field(fields[2], number)?, number)?,
                         value: decode_field(fields[3], number)?,
                     };
                     check_labels(std::iter::once(domain.value.as_str()))?;
@@ -1309,6 +1309,33 @@ mod tests {
             Some(vec![StorageClass::Warm, StorageClass::Cold])
         );
         assert!(parsed.verify_against(&snapshot).unwrap().blobs[0].is_intact());
+    }
+
+    #[test]
+    fn a_custom_domain_kind_holding_a_structural_character_round_trips() {
+        let (mut snapshot, requirements) = archive();
+        snapshot
+            .resources
+            .first_mut()
+            .unwrap()
+            .domains
+            .insert(FailureDomain {
+                kind: FailureDomainKind::Custom("rack;100%".into()),
+                value: "r-12".into(),
+            });
+        let document = ExportDocument::new(1, &snapshot, &requirements).unwrap();
+
+        let parsed = ExportDocument::parse(&document.render().unwrap()).unwrap();
+
+        assert!(
+            parsed.resources[&ResourceId("nas".into())]
+                .domains
+                .contains(&FailureDomain {
+                    kind: FailureDomainKind::Custom("rack;100%".into()),
+                    value: "r-12".into(),
+                })
+        );
+        assert_eq!(parsed.resources, document.resources);
     }
 
     #[test]
