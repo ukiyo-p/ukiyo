@@ -2,14 +2,14 @@
 format: OKF-1
 id: adr-0005-storage-resilience-core
 version: 2
-status: proposed
+status: accepted
 created: 2026-11-29
 updated: 2026-12-29T17:50:00Z
 author: AI-generated (ChatGPT)
 generator: OpenAI ChatGPT
-human_reviewed: false
-reviewer: null
-review_date: null
+human_reviewed: true
+reviewer: macmiranda
+review_date: 2026-12-29
 ---
 
 # ADR-0005: Storage resilience core as pure policy and planning layer
