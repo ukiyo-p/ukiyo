@@ -2,14 +2,14 @@
 format: OKF-1
 id: adr-0004-crypto-boundaries
 version: 2
-status: proposed
+status: accepted
 created: 2026-11-29
 updated: 2026-12-30T10:27:00Z
 author: AI-generated (Grok)
 generator: Grok Build
-human_reviewed: false
-reviewer: null
-review_date: null
+human_reviewed: true
+reviewer: macmiranda
+review_date: 2026-12-30
 ---
 
 # ADR-0004: Crypto Boundaries and Epoch Key Authority
