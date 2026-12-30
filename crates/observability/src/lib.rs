@@ -564,10 +564,10 @@ pub enum Refusal {
 
 /// Links one record to the run it belongs to.
 ///
-/// Span ids are derived from the run's own token plus a per-parent counter, so a
-/// whole tree of spans is reproducible from one seed and needs no random
-/// generator - which is also what lets a fault-injection scenario assert on the
-/// trace ids it emitted.
+/// Span ids are derived from the parent span's own token plus a per-parent
+/// counter, so a whole tree of spans is reproducible from one seed and needs no
+/// random generator - which is also what lets a fault-injection scenario assert
+/// on the trace ids it emitted.
 #[derive(Clone, Debug)]
 pub struct TraceContext {
     trace: Identifier,
@@ -599,9 +599,13 @@ impl TraceContext {
     /// passes the result down, so the job's records carry the run's trace id and
     /// name the span that scheduled them, which is what makes one interrupted
     /// migration followable end to end.
+    ///
+    /// The id is built from this span's own token, so a grandchild is
+    /// `run-7.s1.s1` rather than a second `run-7.s1` - two different spans can
+    /// never share an id, however deep the tree goes.
     pub fn child(&mut self) -> Result<Self, IdentifierError> {
         self.children += 1;
-        let token = format!("{}.s{}", self.trace.token(), self.children);
+        let token = format!("{}.s{}", self.span.token(), self.children);
         Ok(Self {
             trace: self.trace.clone(),
             span: Identifier::new(IdKind::Span, &token)?,

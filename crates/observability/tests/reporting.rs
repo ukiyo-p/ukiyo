@@ -427,6 +427,30 @@ fn a_migration_step_carries_the_span_that_dispatched_it() {
 }
 
 #[test]
+fn a_grandchild_span_takes_its_parents_id_not_the_roots() {
+    let mut root = trace();
+    let mut child = root.child().unwrap();
+    let grandchild = child.child().unwrap();
+    assert_eq!(child.span_id(), "run-7.s1");
+    assert_eq!(grandchild.span_id(), "run-7.s1.s1");
+    assert_eq!(grandchild.parent_id(), Some("run-7.s1"));
+    assert_eq!(grandchild.trace_id(), "run-7");
+    let sibling = child.child().unwrap();
+    let second = root.child().unwrap();
+    assert_eq!(sibling.span_id(), "run-7.s1.s2");
+    assert_eq!(second.span_id(), "run-7.s2");
+    let ids = [
+        root.span_id(),
+        child.span_id(),
+        grandchild.span_id(),
+        sibling.span_id(),
+        second.span_id(),
+    ];
+    let unique: BTreeSet<&str> = ids.iter().copied().collect();
+    assert_eq!(unique.len(), ids.len(), "span ids must stay distinct");
+}
+
+#[test]
 fn a_failed_step_and_an_abort_reason_are_codes_not_sentences() {
     let link = trace();
     let mut job = MigrationJob::new("migrate-2", plan());
