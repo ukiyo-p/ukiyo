@@ -17,3 +17,38 @@ jobs:
         run: cargo fmt --all --check
       - name: Run tests
         run: cargo test --workspace
+
+  # The catalog persistence boundary is verified against a real PostgreSQL: the
+  # migrations are applied to a database that starts empty, and the shared
+  # conformance suite runs against it. A migration that fails to apply fails here.
+  catalog-postgres:
+    name: Catalog persistence (PostgreSQL)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ukiyo
+          POSTGRES_PASSWORD: ukiyo
+          POSTGRES_DB: ukiyo
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U ukiyo"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      UKIYO_POSTGRES_URL: postgres://ukiyo:ukiyo@127.0.0.1:55432/ukiyo
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply the catalog migrations from empty
+        run: cargo run -p catalog_postgres --bin catalog_migrate -- apply
+      - name: Run the persistence suite against the migrated database
+        run: cargo test -p catalog_postgres
+      - name: Reverse the newest migration and apply it again
+        run: |
+          cargo run -p catalog_postgres --bin catalog_migrate -- reverse
+          cargo run -p catalog_postgres --bin catalog_migrate -- apply
+      - name: Report the migration ledger
+        run: cargo run -p catalog_postgres --bin catalog_migrate -- status
