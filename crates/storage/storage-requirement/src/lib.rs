@@ -515,7 +515,9 @@ impl RequirementLedger {
     /// a pin, each change must name the revision it followed, and the values must
     /// chain. A gap, a repeated revision, or a prior that does not match the
     /// record before it is an error naming the blob and revision, because a trail
-    /// with a hole in it is indistinguishable from a deleted relaxation.
+    /// with a hole in it is indistinguishable from a deleted relaxation. Each
+    /// record's comparison is recomputed from its two policies as well, so a
+    /// corrupted entry cannot relabel a relaxation as a strengthening.
     pub fn replay(records: &[RequirementRecord]) -> Result<Self, RequirementError> {
         let mut ledger = Self::new();
         for record in records {
@@ -525,6 +527,17 @@ impl RequirementLedger {
     }
 
     fn replay_one(&mut self, record: &RequirementRecord) -> Result<(), RequirementError> {
+        // The comparison is the record's own claim about its direction, and the
+        // trail is the audit record of whether a requirement was relaxed. Take
+        // the claim from the two policies instead of reading the stored one.
+        if compare(&record.prior, &record.next) != record.comparison {
+            return Err(RequirementError::BrokenTrail {
+                blob: record.blob.clone(),
+                revision: record.to_revision,
+                details: "the recorded comparison is not what the two requirements compare to"
+                    .into(),
+            });
+        }
         match record.origin {
             RecordOrigin::Pinned => {
                 if self.pinned.contains_key(&record.blob) {
@@ -584,6 +597,16 @@ impl RequirementLedger {
                         blob: record.blob.clone(),
                         revision: record.to_revision,
                         details: "the prior value is not what the trail before it produced".into(),
+                    });
+                }
+                // `change` refuses to record a revision that changes nothing, so a
+                // revised entry whose two policies are identical did not come from
+                // the ledger.
+                if record.comparison == RequirementComparison::Identical {
+                    return Err(RequirementError::BrokenTrail {
+                        blob: record.blob.clone(),
+                        revision: record.to_revision,
+                        details: "a revision that changes nothing is not a change".into(),
                     });
                 }
                 validate(&record.next).map_err(RequirementError::InvalidPolicy)?;
@@ -1027,6 +1050,41 @@ mod tests {
         let forged = ledger.records()[1].clone();
         let mut forged = forged;
         forged.prior = policy(9);
+
+        assert!(matches!(
+            RequirementLedger::replay(&[ledger.records()[0].clone(), forged]),
+            Err(RequirementError::BrokenTrail { revision: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn a_trail_that_relabels_a_relaxation_as_a_strengthening_is_refused() {
+        let mut ledger = ledger_pinned("b1", 3);
+        ledger
+            .change(&BlobId("b1".into()), &policy(2), 1, &authorization())
+            .unwrap();
+
+        let mut relabelled = ledger.records()[1].clone();
+        assert!(relabelled.is_relaxation());
+        relabelled.comparison = RequirementComparison::Stronger;
+        assert!(!relabelled.is_relaxation());
+
+        assert!(matches!(
+            RequirementLedger::replay(&[ledger.records()[0].clone(), relabelled]),
+            Err(RequirementError::BrokenTrail { revision: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn a_revised_record_that_changes_nothing_is_refused() {
+        let mut ledger = ledger_pinned("b1", 2);
+        ledger
+            .change(&BlobId("b1".into()), &policy(1), 1, &authorization())
+            .unwrap();
+
+        let mut forged = ledger.records()[1].clone();
+        forged.next = forged.prior.clone();
+        forged.comparison = RequirementComparison::Identical;
 
         assert!(matches!(
             RequirementLedger::replay(&[ledger.records()[0].clone(), forged]),
