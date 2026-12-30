@@ -1,0 +1,12 @@
+[package]
+name = "observability"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+storage_integrity = { path = "../storage/storage-integrity" }
+storage_model = { path = "../storage/storage-model" }
+storage_migration = { path = "../storage/storage-migration" }
+storage_policy = { path = "../storage/storage-policy" }
+storage_scheduler = { path = "../storage/storage-scheduler" }
