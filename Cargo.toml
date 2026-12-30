@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
-  "crates/crypto", "crates/protocol", "crates/archive-core",
+  "crates/crypto", "crates/key-hierarchy", "crates/protocol", "crates/archive-core",
   "crates/observability",
   "crates/storage/storage-core", "crates/storage/storage-model",
   "crates/storage/storage-policy", "crates/storage/storage-placement",
