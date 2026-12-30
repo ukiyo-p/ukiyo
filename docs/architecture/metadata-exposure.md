@@ -4,9 +4,9 @@ id: ukiyo-metadata-exposure
 version: 2
 status: proposed
 created: 2026-12-19
-updated: 2026-12-30T10:25:00Z
-author: AI-generated (Grok)
-generator: Grok Build
+updated: 2026-12-30T10:27:00Z
+author: AI-generated (Aeon agent; v2 revision by Grok)
+generator: Aeon feature skill (Qwen Code harness); v2 revision by Grok Build
 human_reviewed: false
 reviewer: null
 review_date: null
@@ -38,7 +38,8 @@ Three boundaries matter, and they do not have the same adversary on each side.
 | Per-object random DEK generation | Client | PRD Security, #60 |
 | Object encryption and decryption (AEAD) | Client | PRD Security, #17 |
 | Key envelope wrapping and unwrapping | Client | `security-architecture.md`, #17 |
-| Epoch key generation on membership change | Owner's device only | `ADR-0004`: fresh independent epochs; never derived from keys a revoked member held |
+| Epoch key generation on membership change | Client, family owner's device only | `ADR-0004`; `security-architecture.md`: fresh epochs, never derived from keys a revoked member held |
+| Authorization of a new member's device to receive keys | Client; the owner verifies the device fingerprint out of band | `ADR-0004`: the server only relays opaque envelopes |
 | Ciphertext and envelope storage | Server | `overview.md` |
 | Replica placement planning | Server | `storage_placement::plan`, advisory and revalidated before execution |
 | Replication, migration, drain and retirement | Server | `storage_migration::MigrationJob`, copy-verify-commit-retire |
@@ -65,8 +66,8 @@ From the server, from operators and from every storage provider: the media bytes
 | How well protected each object is: verified count, deficit, per-domain counts, missing domain kinds | Server, operators | `storage_policy::PolicyReport` |
 | A durable history of job progress: started, per-step checkpoints, finished, failed with a reason string | Server, operators | `storage_scheduler::JobJournal`, append-only and replayed on reopen; `storage_migration` names checkpoints `<job>:<step>` over `copy`, `verify`, `commit`, `retire`, `abort` |
 | Upload and download timing, rate and volume per account and device | Server, operators, provider | any client-server protocol; no batching or padding is designed |
-| Membership relationships and epoch numbers | Server, operators | PRD requires future-only revocation, which the server must be able to enforce; epoch advances are visible when an owner rotates keys (`ADR-0004`) |
-| Upload pauses after membership removal until a new epoch exists | Server, operators, provider | `ADR-0004`: uploads to affected albums wait for an owner device so new content is not encrypted under a key a removed member held |
+| Membership relationships and epoch numbers | Server, operators | PRD requires future-only revocation, which the server must be able to enforce |
+| Timing of epoch rotations, and the gap in uploads to affected albums between a member removal and the new epoch | Server, operators | `ADR-0004`: the server relays the envelopes an owner's device issues on each membership change, and uploads pause until the new epoch key exists |
 | Aggregate archive growth | Server, operators, provider | capacity accounting drives placement |
 
 Sizes and timestamps are the two entries that deserve emphasis. Sizes are contract-visible rather than incidentally visible: an adapter cannot satisfy `list()` without reporting them, and an authenticated encryption scheme adds a deterministic overhead, so an observer holding a candidate plaintext can confirm it by length alone. Timestamps turn the inventory into an activity record — when an object was written, when it was last read, when it was scrubbed — which is often enough to infer use even when content is not.
@@ -95,6 +96,10 @@ Stated plainly, because each of these survives a correct implementation of every
 - Do not store server-side what the client can recompute — thumbnails, derived indexes, previews — without an explicit decision recorded here first.
 - Deleting an object must also age out or delete its metadata, and the export required by #16 must carry inventory and recovery metadata without secret key material.
 
+## Resolved decisions
+
+- **Who generates epoch keys, and how a new member's device is authorized to receive them** (#22, #39, #40): decided in [ADR-0004](../decisions/ADR-0004-crypto-boundaries.md). Only a family owner's device generates shared album and epoch keys, with a fresh independent key on every membership change. Before wrapping a key to a new member's device, the owner verifies that device's public-key fingerprint out of band. The server only relays opaque envelopes.
+
 ## Open decisions
 
 Each of these changes the exposure table above, so none of them may be assumed resolved.
@@ -106,8 +111,6 @@ Each of these changes the exposure table above, so none of them may be assumed r
 - Envelope and metadata protocol versioning; `crates/protocol` is a scaffold. (#37, ADR-0004)
 - Client-compromise detection, containment and response: no design exists.
 - Retention and erasure of metadata after object deletion. (#16)
-
-Epoch-key generation and device authorization are decided in `ADR-0004`: only an owner's device generates shared album / epoch keys; on every membership change that device creates a fresh independent epoch key; before wrapping a key to a new member's device the owner verifies the device public-key fingerprint out of band. Implementation remains in #39 / #40.
 
 ## Verification
 
