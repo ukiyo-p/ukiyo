@@ -577,12 +577,19 @@ fn trusted(replica: &Replica, resources: &[StorageResource]) -> bool {
             .any(|resource| resource.id == replica.resource && resource.eligible_for_durability())
 }
 
-/// Whether a counted copy of this blob already stands on this resource's
-/// identifier, which makes the payload there a durable replica rather than this
-/// job's discarded attempt.
+/// Whether this job's own destination replica — the counted record at
+/// [`destination_replica`] — already stands on this resource, which makes the
+/// payload there a durable replica rather than this job's discarded attempt.
+///
+/// A counted copy under any other identifier (a seeded or legacy record) is a
+/// record of its own and does not own the bytes at `resource:blob`. Sparing
+/// those would wedge the copy: every later pass would hit `AlreadyExists`, read
+/// back the mismatch and refuse again, so the deficit would never close.
 fn trusted_copy(snapshot: &StorageSnapshot, job: &ReplicationJob) -> bool {
+    let id = destination_replica(job);
     snapshot.replicas.iter().any(|replica| {
-        replica.blob == job.blob
+        replica.id == id
+            && replica.blob == job.blob
             && replica.resource == job.resource
             && trusted(replica, &snapshot.resources)
     })
@@ -682,5 +689,99 @@ fn deferral_reason(deferral: &Deferral) -> String {
         Deferral::BudgetExhausted { budget } => {
             format!("operation budget of {budget} exhausted")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use storage_model::{
+        AvailabilityStatus, BlobId, IntegrityStatus, Replica, ReplicaId, ReplicaState,
+        ResourceHealth, ResourceId, StorageClass, StorageResource, StorageSnapshot,
+        VerificationStatus,
+    };
+    use storage_replication::ReplicationJob;
+
+    use super::{destination_replica, trusted_copy};
+
+    fn resource(id: &str) -> StorageResource {
+        StorageResource {
+            id: ResourceId(id.into()),
+            class: StorageClass::Warm,
+            health: ResourceHealth::Online,
+            capacity_bytes: Some(100),
+            used_bytes: Some(0),
+            domains: BTreeSet::new(),
+            capabilities: BTreeSet::new(),
+        }
+    }
+
+    fn counted_replica(id: &str, on: &str) -> Replica {
+        Replica {
+            id: ReplicaId(id.into()),
+            blob: BlobId("object-1".into()),
+            resource: ResourceId(on.into()),
+            state: ReplicaState::Verified,
+            verification: VerificationStatus::Verified,
+            integrity: IntegrityStatus::Healthy,
+            availability: AvailabilityStatus::Available,
+            verified_at_unix: Some(1),
+            last_existence_check_unix: Some(1),
+            last_read_unix: Some(1),
+            last_write_unix: Some(1),
+            size_bytes: 10,
+        }
+    }
+
+    fn copy_to(on: &str) -> ReplicationJob {
+        ReplicationJob {
+            blob: BlobId("object-1".into()),
+            resource: ResourceId(on.into()),
+            size_bytes: 10,
+            reason: "1 of 2 verified replicas".into(),
+        }
+    }
+
+    fn snapshot(replicas: Vec<Replica>) -> StorageSnapshot {
+        StorageSnapshot {
+            resources: vec![resource("two"), resource("three")],
+            replicas,
+        }
+    }
+
+    #[test]
+    fn only_the_destinations_own_record_owns_the_payload_there() {
+        let job = copy_to("three");
+
+        let own = snapshot(vec![counted_replica(&destination_replica(&job).0, "three")]);
+        assert!(
+            trusted_copy(&own, &job),
+            "the destination's own counted replica owns the payload there"
+        );
+
+        let legacy = snapshot(vec![counted_replica("legacy-three", "three")]);
+        assert!(
+            !trusted_copy(&legacy, &job),
+            "a counted copy under another identifier is not a record of resource:blob"
+        );
+
+        let elsewhere = snapshot(vec![counted_replica(
+            &destination_replica(&copy_to("two")).0,
+            "two",
+        )]);
+        assert!(
+            !trusted_copy(&elsewhere, &job),
+            "a counted copy on another resource is not the destination's"
+        );
+    }
+
+    #[test]
+    fn a_destination_record_that_does_not_count_spares_nothing() {
+        let job = copy_to("three");
+        let mut corrupt = counted_replica(&destination_replica(&job).0, "three");
+        corrupt.integrity = IntegrityStatus::Corrupt;
+
+        assert!(!trusted_copy(&snapshot(vec![corrupt]), &job));
     }
 }
