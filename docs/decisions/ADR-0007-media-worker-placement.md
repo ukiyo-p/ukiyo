@@ -2,14 +2,14 @@
 format: OKF-1
 id: adr-0007-media-worker-placement
 version: 1
-status: proposed
+status: accepted
 created: 2026-12-30
 updated: 2026-12-30T22:26:00Z
 author: AI-generated (Qwen Code)
 generator: Qwen Code 0.30.2
-human_reviewed: false
-reviewer: null
-review_date: null
+human_reviewed: true
+reviewer: macmiranda
+review_date: 2026-12-31
 ---
 
 # ADR-0007: Media work placement under end-to-end encryption
