@@ -2,14 +2,14 @@
 format: OKF-1
 id: adr-0008-hpke-device-key-wrapping
 version: 1
-status: proposed
+status: accepted
 created: 2026-12-31
 updated: 2026-12-31T11:14:05Z
 author: AI-generated (Qwen Code)
 generator: Qwen Code 0.30.2
-human_reviewed: false
-reviewer: null
-review_date: null
+human_reviewed: true
+reviewer: macmiranda
+review_date: 2026-12-31
 ---
 
 # ADR-0008: HPKE for device key wrapping
