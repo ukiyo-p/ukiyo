@@ -626,7 +626,7 @@ fn write_frame(protocol: ProtocolVersion, suite: CryptoSuite, message: &Message)
         .u16(protocol.0)
         .u16(suite.0)
         .u16(message.kind())
-        .u32(body.len() as u32)
+        .u32(u32::try_from(body.len()).expect("frame body exceeds u32::MAX"))
         .raw(&body);
     frame.into_bytes()
 }
@@ -767,9 +767,10 @@ impl Writer {
     }
 
     /// Write a list length. A list longer than [`MAX_ITEMS`] produces a frame this crate
-    /// refuses to read back, which is the failure a caller should see.
+    /// refuses to read back, which is the failure a caller should see. A value above
+    /// `u32::MAX` panics rather than silently truncating the count.
     fn count(&mut self, value: usize) -> &mut Self {
-        self.u32(value as u32)
+        self.u32(u32::try_from(value).expect("encoded count exceeds u32::MAX"))
     }
 
     fn raw(&mut self, bytes: &[u8]) -> &mut Self {
@@ -1161,7 +1162,7 @@ mod tests {
             limit: 20,
         }
         .encode();
-        let promised = (longer.len() - HEADER_LEN + 1) as u32;
+        let promised = u32::try_from(longer.len() - HEADER_LEN + 1).unwrap();
         longer[6..10].copy_from_slice(&promised.to_be_bytes());
         assert_eq!(Envelope::decode(&longer), Err(ProtocolError::Truncated));
 
@@ -1229,7 +1230,7 @@ mod tests {
             .u16(PROTOCOL_VERSION)
             .u16(CryptoSuite::CURRENT.0)
             .u16(kind)
-            .u32(body.len() as u32)
+            .u32(u32::try_from(body.len()).unwrap())
             .raw(&body);
         frame.into_bytes()
     }
