@@ -67,6 +67,24 @@ const EVENT_COLUMNS: &str = "id, membership_id, family_id, member_id, actor_id, 
 const SELECT_ENTRY: &str = "SELECT id, album_id, content_blob FROM catalog.object WHERE id = $1";
 const SELECT_ENTRY_METADATA: &str =
     "SELECT blob FROM catalog.object_metadata WHERE object_id = $1 ORDER BY position";
+/// Serializes the appends of one membership's log for the rest of the transaction.
+///
+/// Membership is stored only as its event log, so there is no row to lock. Two
+/// appends for one membership must not both validate against the same stored
+/// snapshot: the joined log they would leave behind replays to no legal record,
+/// and the membership is unreadable from then on. The lock is advisory and
+/// transaction-scoped, so it is released by the commit or rollback that ends the
+/// write and needs no row to exist.
+const LOCK_MEMBERSHIP_LOG: &str =
+    "SELECT pg_advisory_xact_lock(hashtextextended('catalog.membership_event:' || $1, 0))";
+
+/// The read of a membership log, by one column, in written-replay order.
+fn events_query(column: &str) -> String {
+    format!(
+        "SELECT {EVENT_COLUMNS} FROM catalog.membership_event \
+         WHERE {column} = $1 ORDER BY at_unix, id"
+    )
+}
 
 fn backend<T: fmt::Display>(detail: T) -> CatalogError {
     CatalogError::Backend {
@@ -326,10 +344,7 @@ impl PostgresCatalog {
         column: &str,
         id: &str,
     ) -> Result<Vec<MembershipEvent>, CatalogError> {
-        let statement = format!(
-            "SELECT {EVENT_COLUMNS} FROM catalog.membership_event \
-             WHERE {column} = $1 ORDER BY at_unix, id"
-        );
+        let statement = events_query(column);
         self.connection
             .rows(&statement, &[&id])
             .map_err(refused)?
@@ -459,13 +474,29 @@ impl CatalogStore for PostgresCatalog {
             Some(first) => first.membership.to_string(),
             None => return Err(CatalogError::EmptyEventBatch),
         };
-        let stored = self.events_matching("membership_id", &subject)?;
-        let record = catalog_store::validate_appended_log(&stored, events)?;
         let rows: Vec<EventRow> = events.iter().map(event_row).collect();
+        let stored_query = events_query("membership_id");
         let runtime = self.connection.runtime.clone();
         let client = &mut self.connection.client;
         runtime.block_on(async move {
             let transaction = client.transaction().await.map_err(refused)?;
+            // The joined log is validated inside the transaction and behind the
+            // lock, so a second appender for the same membership validates
+            // against what this one wrote rather than against the snapshot it
+            // read before it: the log the archive keeps is the log that was
+            // checked.
+            transaction
+                .execute(LOCK_MEMBERSHIP_LOG, &[&subject])
+                .await
+                .map_err(refused)?;
+            let stored: Vec<MembershipEvent> = transaction
+                .query(stored_query.as_str(), &[&subject])
+                .await
+                .map_err(refused)?
+                .iter()
+                .map(event_from_row)
+                .collect::<Result<Vec<MembershipEvent>, CatalogError>>()?;
+            let record = catalog_store::validate_appended_log(&stored, events)?;
             for row in rows {
                 let (id, membership, family, member, actor, at_unix, kind, from, to) = row;
                 transaction
@@ -495,9 +526,9 @@ impl CatalogStore for PostgresCatalog {
                         }
                     })?;
             }
-            transaction.commit().await.map_err(refused)
-        })?;
-        Ok(record)
+            transaction.commit().await.map_err(refused)?;
+            Ok(record)
+        })
     }
 
     fn user(&self, id: &UserId) -> Result<Option<User>, CatalogError> {
