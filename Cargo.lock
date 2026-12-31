@@ -513,6 +513,19 @@ name = "storage_model"
 version = "0.1.0"
 
 [[package]]
+name = "storage_operator"
+version = "0.1.0"
+dependencies = [
+ "storage_integrity",
+ "storage_migration",
+ "storage_model",
+ "storage_policy",
+ "storage_replication",
+ "storage_requirement",
+ "storage_scheduler",
+]
+
+[[package]]
 name = "storage_placement"
 version = "0.1.0"
 dependencies = [
