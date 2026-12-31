@@ -196,6 +196,9 @@ impl ExportDocument {
         for resource in &snapshot.resources {
             check_labels(resource.capabilities.iter().map(String::as_str))?;
             check_labels(resource.domains.iter().map(|domain| domain.value.as_str()))?;
+            for domain in &resource.domains {
+                check_domain_kind(&domain.kind)?;
+            }
             if resources
                 .insert(resource.id.clone(), resource.clone())
                 .is_some()
@@ -219,6 +222,9 @@ impl ExportDocument {
 
         let mut exported = BTreeMap::new();
         for (blob, policy) in requirements {
+            for kind in &policy.required_domain_kinds {
+                check_domain_kind(kind)?;
+            }
             validate(policy).map_err(|_| ExportError::InvalidRequirement {
                 blob: blob.0.clone(),
             })?;
@@ -297,7 +303,7 @@ impl ExportDocument {
                     expect_fields(&fields, 5, number)?;
                     let blob = BlobId(decode_field(fields[1], number)?);
                     let policy = StoragePolicy {
-                        minimum_verified_replicas: parse_number(fields[2], number)? as usize,
+                        minimum_verified_replicas: parse_minimum_replicas(fields[2], number)?,
                         required_domain_kinds: parse_domain_kinds(fields[3], number)?,
                         allowed_classes: parse_classes(fields[4], number)?,
                     };
@@ -575,6 +581,14 @@ fn parse_optional_number(value: &str, line: usize) -> Result<Option<u64>, Export
     }
 }
 
+/// Read a replica minimum without truncating it on narrower targets.
+fn parse_minimum_replicas(value: &str, line: usize) -> Result<usize, ExportError> {
+    usize::try_from(parse_number(value, line)?).map_err(|_| ExportError::MalformedRecord {
+        line,
+        reason: "replica minimum out of range",
+    })
+}
+
 fn optional_number(value: Option<u64>) -> String {
     value.map(|number| number.to_string()).unwrap_or_default()
 }
@@ -686,6 +700,15 @@ fn check_labels<'a>(values: impl Iterator<Item = &'a str>) -> Result<(), ExportE
     Ok(())
 }
 
+/// A custom failure-domain kind is free text too, so its name gets the same
+/// key-material guard as capabilities and domain values.
+fn check_domain_kind(kind: &FailureDomainKind) -> Result<(), ExportError> {
+    match kind {
+        FailureDomainKind::Custom(value) => check_labels(std::iter::once(value.as_str())),
+        _ => Ok(()),
+    }
+}
+
 fn domain_kind_tag(kind: &FailureDomainKind) -> String {
     match kind {
         FailureDomainKind::Device => "device".to_owned(),
@@ -704,6 +727,7 @@ fn domain_kind_from_tag(tag: &str, line: usize) -> Result<FailureDomainKind, Exp
         if value.is_empty() {
             return Err(malformed("custom domain kind without a name"));
         }
+        check_labels(std::iter::once(value))?;
         return Ok(FailureDomainKind::Custom(value.to_owned()));
     }
     Ok(match tag {
@@ -858,6 +882,7 @@ mod tests {
 
     use super::{
         CopyFault, CopyFinding, ExportDocument, ExportError, KEY_MATERIAL_WORDS, MAX_LABEL_BYTES,
+        encode_field,
     };
 
     fn resource(id: &str) -> StorageResource {
@@ -1351,5 +1376,70 @@ mod tests {
                 blob: "blob-a".into()
             })
         );
+    }
+
+    #[test]
+    fn a_custom_kind_named_for_key_material_is_refused_without_echoing_it() {
+        let (snapshot, requirements) = archive();
+
+        let mut leaked = snapshot.clone();
+        leaked.resources.first_mut().unwrap().domains = BTreeSet::from([FailureDomain {
+            kind: FailureDomainKind::Custom("secret".into()),
+            value: "rack-1".into(),
+        }]);
+        let err = ExportDocument::new(1, &leaked, &requirements).unwrap_err();
+        assert_eq!(err, ExportError::KeyMaterialLabel);
+        assert!(!format!("{err:?}").contains("secret"));
+
+        let mut leaked = requirements.clone();
+        leaked
+            .get_mut(&BlobId("blob-a".into()))
+            .unwrap()
+            .required_domain_kinds = vec![FailureDomainKind::Custom("passphrase".into())];
+        let err = ExportDocument::new(1, &snapshot, &leaked).unwrap_err();
+        assert_eq!(err, ExportError::KeyMaterialLabel);
+        assert!(!format!("{err:?}").contains("passphrase"));
+
+        let document = ExportDocument::new(1, &snapshot, &requirements).unwrap();
+        let mut lines = document
+            .render()
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let resource_id = encode_field("nas").unwrap();
+        lines.push(format!("D\t{resource_id}\tcustom:secret\track-1"));
+        let err = ExportDocument::parse(&(lines.join("\n") + "\n")).unwrap_err();
+        assert_eq!(err, ExportError::KeyMaterialLabel);
+        assert!(!format!("{err:?}").contains("secret"));
+
+        let mut lines = document
+            .render()
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let blob = requirements.keys().next().unwrap();
+        lines.push(format!(
+            "P\t{}\t1\tcustom:passphrase\t",
+            encode_field(&blob.0).unwrap()
+        ));
+        let err = ExportDocument::parse(&(lines.join("\n") + "\n")).unwrap_err();
+        assert_eq!(err, ExportError::KeyMaterialLabel);
+        assert!(!format!("{err:?}").contains("passphrase"));
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn a_replica_minimum_above_usize_is_refused() {
+        let err = parse_minimum_replicas("18446744073709551615", 1).unwrap_err();
+        assert_eq!(
+            err,
+            ExportError::MalformedRecord {
+                line: 1,
+                reason: "replica minimum out of range"
+            }
+        );
+        assert_eq!(parse_minimum_replicas("3", 1).unwrap(), 3);
     }
 }
