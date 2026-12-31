@@ -55,8 +55,11 @@
 //! `PROTOCOL_VERSION` is **unstable until software version 1.0.0 is released**. Before
 //! 1.0.0 a version bump may change frame layout, field order, or message semantics with
 //! no backwards-compatibility promise, so the golden vectors pin the current encoder for
-//! regression testing rather than a frozen wire contract. After 1.0.0, changing the wire
-//! format requires an explicit version bump and a recorded compatibility decision.
+//! regression testing rather than a frozen wire contract. While unstable
+//! (`0.MINOR.PATCH`), a client is **only guaranteed to work with a server at the same
+//! minor version**; pairs across different minor versions may speak different
+//! `PROTOCOL_VERSION`s or wire semantics. After 1.0.0, changing the wire format requires
+//! an explicit version bump and a recorded compatibility decision.
 use std::fmt;
 
 use archive_core::{
@@ -67,9 +70,10 @@ use archive_core::{
 /// The protocol version this crate emits, and the only one it accepts.
 ///
 /// **Unstable until software version 1.0.0 is released.** Before then this value may
-/// be bumped for any wire-format change without a backwards-compatibility promise (#116).
-/// Bumping it is a wire-format change: vectors stay recorded under the version that
-/// produced them, and a reader must keep refusing what it cannot parse.
+/// be bumped for any wire-format change without a backwards-compatibility promise (#116),
+/// and an unstable client is only guaranteed to interoperate with a server at the same
+/// minor version. Bumping it is a wire-format change: vectors stay recorded under the
+/// version that produced them, and a reader must keep refusing what it cannot parse.
 pub const PROTOCOL_VERSION: u16 = 1;
 
 /// Largest accepted body, so a corrupt length cannot become an allocation request.
