@@ -215,7 +215,7 @@ impl Gate {
         let mut out = String::with_capacity(input.len());
         let mut token = String::new();
         for ch in input.chars().chain(std::iter::once('\u{0}')) {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '+' | '/' | '=' | '_' | '-') {
+            if is_key_run_char(ch) {
                 token.push(ch);
                 continue;
             }
@@ -244,33 +244,49 @@ impl Gate {
     }
 }
 
+/// One character of a key run: the base64 alphabet and the base64url alphabet
+/// together, since a wrapping key or a JWT segment is written in either.
+///
+/// [`Gate::replace_key_runs`] gathers runs over exactly this set and
+/// [`is_key_shaped`] classifies them over exactly this set. When the two
+/// disagreed, a run was gathered that the classifier could never accept, so a
+/// base64url secret passed through the gate unredacted.
+fn is_key_run_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '+' | '/' | '=' | '_' | '-')
+}
+
 /// Whether one run of characters looks like a key rather than a word.
 ///
-/// Deliberately conservative: it needs either a base64 or hex alphabet with
-/// length, or a recognised access-key prefix. A reason that says
-/// `resource-two` or `retry after 30s` passes untouched, because redacting
-/// ordinary identifiers would hide the thing the operator has to act on.
+/// Deliberately conservative: it needs a base64 or base64url run of length, in
+/// one of four shapes - a digest of hex digits, a run carrying base64 padding or
+/// delimiters, a run mixing both letter cases with a digit, which is what a
+/// random base64url secret looks like, or a recognised access-key prefix. A
+/// reason that says `resource-two` or `local-fs-1` passes untouched, because
+/// redacting ordinary identifiers would hide the thing the operator has to act
+/// on.
 fn is_key_shaped(token: &str) -> bool {
     let chars: Vec<char> = token.chars().collect();
-    if chars
-        .iter()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
-    {
-        if chars.len() >= SECRET_MIN_CHARS {
-            let has_digit = chars.iter().any(|c| c.is_ascii_digit());
-            let has_symbol = chars.iter().any(|c| matches!(c, '+' | '/' | '='));
-            let all_hex = chars.iter().all(|c| c.is_ascii_hexdigit());
-            if has_digit && (has_symbol || all_hex) {
-                return true;
-            }
-            if all_hex && chars.len() >= HEX_MIN_CHARS {
-                return true;
-            }
-        }
-        let upper: String = chars.iter().collect::<String>().to_ascii_uppercase();
-        return upper.starts_with("AKIA") && chars.len() >= 20;
+    if !chars.iter().all(|c| is_key_run_char(*c)) {
+        return false;
     }
-    false
+    if chars.len() >= SECRET_MIN_CHARS {
+        let has_digit = chars.iter().any(|c| c.is_ascii_digit());
+        let has_symbol = chars.iter().any(|c| matches!(c, '+' | '/' | '='));
+        let all_hex = chars.iter().all(|c| c.is_ascii_hexdigit());
+        let has_upper = chars.iter().any(|c| c.is_ascii_uppercase());
+        let has_lower = chars.iter().any(|c| c.is_ascii_lowercase());
+        if has_digit && (has_symbol || all_hex) {
+            return true;
+        }
+        if all_hex && chars.len() >= HEX_MIN_CHARS {
+            return true;
+        }
+        if has_digit && has_upper && has_lower {
+            return true;
+        }
+    }
+    let upper: String = chars.iter().collect::<String>().to_ascii_uppercase();
+    upper.starts_with("AKIA") && chars.len() >= 20
 }
 
 /// A failure-domain kind, with operator-supplied custom text vetted.
@@ -1450,12 +1466,42 @@ mod tests {
     #[test]
     fn only_key_shaped_runs_are_flagged() {
         assert!(is_key_shaped("q3Wvx8K2mL+pR5tYhZcN0aBfgH1dJ"));
+        assert!(is_key_shaped("q3Wvx8K2mL-pR5tYhZcN0aBfgH1dJ"));
+        assert!(is_key_shaped("wq8Zf3TbYk9oV2mQxLpJ_nA7cR4sE1hU"));
+        assert!(is_key_shaped("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"));
         assert!(is_key_shaped("0123456789abcdef0123456789abcdef"));
         assert!(is_key_shaped("AKIAIOSFODNN7EXAMPLE"));
         assert!(!is_key_shaped("storage-orchestrator"));
         assert!(!is_key_shaped("local-fs-1"));
+        assert!(!is_key_shaped("us-east-1-availability-zone"));
+        assert!(!is_key_shaped("STORAGE_REQUIREMENT_LEDGER"));
         assert!(!is_key_shaped("b1"));
         assert!(!is_key_shaped("aaaa"));
+    }
+
+    #[test]
+    fn a_url_safe_secret_in_a_reason_is_replaced_and_counted() {
+        let mut gate = Gate::default();
+        let disclosure = gate
+            .text("provider refused the wrapping key wq8Zf3TbYk9oV2mQxLpJ_nA7cR4sE1hU for blob b7");
+        assert_eq!(
+            disclosure.text,
+            "provider refused the wrapping key [redacted] for blob b7"
+        );
+        assert_eq!(gate.summary().fields_redacted, 1);
+    }
+
+    #[test]
+    fn a_bearer_token_is_replaced_segment_by_segment() {
+        let token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1a-kiyoU2VjcmV0In0.\
+                     Yh9xLp2Qr7sTv4Wz8Nc3Mb6Kd1Fg";
+        let mut gate = Gate::default();
+        let disclosure = gate.text(&format!("request carried bearer {token}"));
+        assert_eq!(
+            disclosure.text,
+            "request carried bearer [redacted].[redacted].[redacted]"
+        );
+        assert_eq!(gate.summary().fields_redacted, 3);
     }
 
     #[test]
