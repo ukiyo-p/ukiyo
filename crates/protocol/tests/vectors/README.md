@@ -62,6 +62,8 @@ refusing what it does not implement.
 `PROTOCOL_VERSION` and the vectors under `v1/` are **unstable until software version
 1.0.0 is released**. Before 1.0.0 a version bump may change frame layout, field order or
 message semantics with no backwards-compatibility promise; these vectors are cross-client
-regression checks for the current encoder, not a frozen wire contract. From 1.0.0 onward,
-a wire-format change requires a new `PROTOCOL_VERSION`, a new `v<N>/` directory, and a
-recorded compatibility decision.
+regression checks for the current encoder, not a frozen wire contract. While unstable
+(`0.MINOR.PATCH`), a client is **only guaranteed to work with a server at the same minor
+version** — different minor lines may not interoperate. From 1.0.0 onward, a wire-format
+change requires a new `PROTOCOL_VERSION`, a new `v<N>/` directory, and a recorded
+compatibility decision.
