@@ -305,7 +305,7 @@ pub struct S3Backend {
 
 impl S3Backend {
     /// Build a client for `config` and check that the provider enforces
-    /// `If-None-Match: *`: a throwaway key outside the prefix is written twice and
+    /// `If-None-Match: *`: a throwaway key under `{prefix}/.probe/` is written twice and
     /// the second write must be refused with `412`. A provider that accepts it
     /// cannot back the create-only rule, so connecting fails naming the bucket.
     ///
@@ -354,7 +354,8 @@ impl S3Backend {
     }
 
     fn probe_conditional_writes(&self) -> Result<(), BackendError> {
-        let key = probe_key();
+        // Inside the prefix, so credentials limited to `{prefix}/*` are enough.
+        let key = format!("{}{}", self.key_prefix(), probe_name());
         let first = self.put_if_none_match(&key)?;
         let second = if success(first.0) {
             self.put_if_none_match(&key)
@@ -404,6 +405,9 @@ impl S3Backend {
         };
         if identifier.is_empty() {
             return Err(refused("the empty identifier addresses the prefix itself"));
+        }
+        if identifier.starts_with(PROBE_SEGMENT) {
+            return Err(refused("`.probe/` is reserved for the connect-time probe"));
         }
         if identifier.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
             return Err(refused("it contains a control character"));
@@ -475,15 +479,18 @@ fn is_no_such_bucket(body: &[u8]) -> bool {
     String::from_utf8_lossy(body).contains("<Code>NoSuchBucket</Code>")
 }
 
-/// A key for the connect-time probe. It has no `/`, so it can never sit under
-/// `{prefix}/` and `list` never reports it.
-fn probe_key() -> String {
+/// Identifiers under this segment are reserved for the connect-time probe: `put`
+/// and its peers refuse them and `list` never reports them.
+const PROBE_SEGMENT: &str = ".probe/";
+
+/// A name for one connect-time probe, unique to this process and moment.
+fn probe_name() -> String {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
     format!(
-        ".ukiyo-probe-{}-{nanos}-{}",
+        "{PROBE_SEGMENT}{}-{nanos}-{}",
         std::process::id(),
         SEQUENCE.fetch_add(1, Ordering::Relaxed)
     )
@@ -609,7 +616,7 @@ impl BlobBackend for S3Backend {
                     // anything else. Reporting it as a blob would invent a copy.
                     continue;
                 };
-                if identifier.is_empty() {
+                if identifier.is_empty() || identifier.starts_with(PROBE_SEGMENT) {
                     continue;
                 }
                 stored.push(StoredBlob {
@@ -772,17 +779,44 @@ mod tests {
         assert!(connected.is_ok(), "{:?}", connected.err());
         let seen = server.join().unwrap();
         assert!(
-            seen[0].starts_with("PUT /ukiyo-test/.ukiyo-probe-"),
+            seen[0].starts_with("PUT /ukiyo-test/blobs/.probe/"),
             "{seen:?}"
         );
         assert!(
-            seen[1].starts_with("PUT /ukiyo-test/.ukiyo-probe-"),
+            seen[1].starts_with("PUT /ukiyo-test/blobs/.probe/"),
             "{seen:?}"
         );
         assert!(
-            seen[2].starts_with("DELETE /ukiyo-test/.ukiyo-probe-"),
+            seen[2].starts_with("DELETE /ukiyo-test/blobs/.probe/"),
             "{seen:?}"
         );
+    }
+
+    #[test]
+    fn a_leftover_probe_key_is_not_listed_as_a_blob() {
+        const LISTING: &str = "<ListBucketResult><Name>ukiyo-test</Name><Prefix>blobs/</Prefix>\
+            <IsTruncated>false</IsTruncated>\
+            <Contents><Key>blobs/.probe/1-2-3</Key><LastModified>2027-01-01T00:00:00Z</LastModified>\
+            <Size>5</Size></Contents>\
+            <Contents><Key>blobs/photo</Key><LastModified>2027-01-01T00:00:00Z</LastModified>\
+            <Size>7</Size></Contents></ListBucketResult>";
+        let response: &'static str = Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{LISTING}",
+                LISTING.len()
+            )
+            .into_boxed_str(),
+        );
+        let (endpoint, server) = fake_provider(vec![response]);
+        let backend = S3Backend::build(&S3Config {
+            endpoint,
+            ..config()
+        })
+        .unwrap();
+        let listed = backend.list().unwrap();
+        server.join().unwrap();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].blob.0, "photo");
     }
 
     #[test]
@@ -868,6 +902,7 @@ mod tests {
             "",
             "..",
             "../escape",
+            ".probe/left-behind",
             "a/../escape",
             "./now-here",
             "nul\0inside",

@@ -95,11 +95,18 @@ each write and read back their own bytes, both get `Ok`, and the first payload i
 lost.
 
 Create-only is therefore a property of the provider, and connecting checks it.
-`S3Backend::connect` writes a throwaway key outside the prefix with
+`S3Backend::connect` writes a throwaway key under `{prefix}/.probe/` with
 `If-None-Match: *` twice, requires the second write to be refused with `412`, and
 deletes the key. A provider that accepts the second write is refused with an error
 naming the backend and bucket. This shows the provider enforces the header on
 sequential writes; it does not show the check is atomic under a race.
+
+The key is inside the prefix so that a shared bucket needs no wider grant:
+the credentials need to read, write, delete and list under `{prefix}/` only.
+Identifiers starting with `.probe/` are refused, and `list` skips them, so a
+probe left behind by a failed delete is never counted as a blob. On AWS S3,
+reading a missing key answers `403` rather than `404` unless the credentials may
+list, which `put` would report as a refusal.
 
 ## Durability claim
 
