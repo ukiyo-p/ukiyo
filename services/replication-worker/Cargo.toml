@@ -1,0 +1,17 @@
+[package]
+name = "replication_worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+storage_backend = { path = "../../crates/storage/storage-backend" }
+storage_model = { path = "../../crates/storage/storage-model" }
+storage_policy = { path = "../../crates/storage/storage-policy" }
+storage_replication = { path = "../../crates/storage/storage-replication" }
+storage_scheduler = { path = "../../crates/storage/storage-scheduler" }
+
+[dev-dependencies]
+local_fs = { path = "../../crates/storage/adapters/local-fs" }
+simulated = { path = "../../crates/storage/adapters/simulated" }
+storage_backend = { path = "../../crates/storage/storage-backend" }

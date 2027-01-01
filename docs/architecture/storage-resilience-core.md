@@ -1,15 +1,15 @@
 ---
 format: OKF-1
 id: ukiyo-storage-resilience-core
-version: 4
+version: 5
 status: accepted
 created: 2026-11-29
-updated: 2026-12-13T00:38:31Z
-author: AI-generated (ChatGPT)
-generator: OpenAI ChatGPT
+updated: 2026-12-29T17:50:00Z
+author: AI-generated (Grok)
+generator: Grok Build
 human_reviewed: true
 reviewer: macmiranda
-review_date: 2026-12-17
+review_date: 2026-12-29
 ---
 
 # Storage Resilience Core — Design Proposal
@@ -54,7 +54,10 @@ This is a single-process persistence primitive, not a job executor or distribute
 ## Backend contract
 `storage_backend::BlobBackend` is the entire adapter surface: `put`, `get`, `verify`, `sync`, `delete`, `list` and a `capabilities` declaration. Blobs are immutable, so `put` creates and reports `AlreadyExists` rather than overwriting. `verify` reads the payload back and returns Matched or Mismatched as a result, leaving errors for absent blobs and failed I/O, so corruption is recorded as `VerificationStatus::Failed` instead of surfacing as a failure. `delete` is idempotent so cleanup replays after an interrupted migration. `sync` is the durability barrier, and `capabilities().durable_reopen` states whether synced writes survive reopening the backend; callers must not count a replica as durable unless it does.
 
-`storage_contract` holds the conformance suite: one function per rule, parameterized by a backend factory, so an adapter is checked against the same observable behaviour without rewriting tests. It ships an in-memory reference backend that validates the suite itself. That reference is not the fault and latency simulator, which remains follow-up work, and the local filesystem adapter is still to be implemented against this contract.
+`storage_contract` holds the conformance suite: one function per rule, parameterized by a backend factory, so an adapter is checked against the same observable behaviour without rewriting tests. It ships an in-memory reference backend that validates the suite itself. That reference is not the fault and latency simulator. The simulated and local filesystem adapters implement this contract and remain development and test adapters.
+
+## First storage provider
+The first storage provider is an S3-compatible object store. The provider adapter speaks that API and stays behind `BlobBackend`. Local filesystem and simulated backends do not stand in for this provider. A later provider must occupy an independent failure domain. No single vendor is required beyond S3 compatibility.
 
 ## Implementation sequence
 1. Typed domain model and lifecycle validation.
@@ -62,7 +65,8 @@ This is a single-process persistence primitive, not a job executor or distribute
 3. Deterministic placement planner.
 4. Backend contract and simulated backend.
 5. Local filesystem adapter.
-6. Reconciliation, failure injection and migration tests.
+6. S3-compatible object-store adapter as the first storage provider.
+7. Reconciliation, failure injection and migration tests.
 
 ## Risks / open questions
 Policy semantics and resource snapshots need evolution; this proposal intentionally avoids implementing cost optimization, erasure coding, provider-specific behavior, or distributed locking.

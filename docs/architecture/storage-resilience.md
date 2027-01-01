@@ -1,3 +1,17 @@
+---
+format: OKF-1
+id: ukiyo-storage-resilience
+version: 1
+status: accepted
+created: 2026-11-29
+updated: 2026-12-29T17:50:00Z
+author: AI-generated (Grok)
+generator: Grok Build
+human_reviewed: true
+reviewer: macmiranda
+review_date: 2026-12-29
+---
+
 # Storage Resilience
 
 Separate backend adapters, schedulable resources, failure domains, classes, policy, planner, scheduler and execution.
@@ -14,4 +28,4 @@ Migration: plan and journal; validate source; write destination; read-back verif
 
 Scrub and validate ciphertext; quarantine corruption; repair from verified sources. Track verification, read, write and existence-check timestamps separately.
 
-Scheduling safeguards: hysteresis, minimum residence, budget/concurrency limits, pause, dry-run, resource draining. Start with local filesystem and simulated backend. Defer erasure coding and many providers.
+Scheduling safeguards: hysteresis, minimum residence, budget/concurrency limits, pause, dry-run, resource draining. The first storage provider is an S3-compatible object store. Local filesystem and simulated backends remain development and test adapters. Defer erasure coding and additional providers.

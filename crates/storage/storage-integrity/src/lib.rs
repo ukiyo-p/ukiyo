@@ -10,6 +10,11 @@
 //! [`ScrubReport::deferred`] instead of being dropped or forced. The integrity
 //! and availability facts still apply in that case, so a deferred quarantine
 //! never leaves a damaged copy in the count.
+//!
+//! [`apply_gated_scrub`] is the same pass with the policy in the loop: a
+//! corrupt copy is quarantined only when its blob still meets its durability
+//! requirement without it, and the quarantine is otherwise withheld and
+//! reported as the replacement the blob is owed.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,7 +23,9 @@ use storage_model::{
     AvailabilityStatus, BlobId, IntegrityStatus, Replica, ReplicaId, ReplicaState, ResourceId,
     StorageSnapshot, VerificationStatus,
 };
-use storage_policy::counts_toward_durability;
+use storage_policy::{
+    PolicyError, PolicyReport, PolicyStatus, StoragePolicy, counts_toward_durability, evaluate,
+};
 
 /// What one read-back during a scrub established about a replica.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -76,6 +83,9 @@ pub enum IntegrityError {
         from: VerificationStatus,
         to: VerificationStatus,
     },
+    /// The policy a gated scrub was given is not a valid policy, so no
+    /// quarantine can be judged against it.
+    Policy(PolicyError),
 }
 
 /// Apply a scrub pass to a snapshot.
@@ -150,6 +160,182 @@ pub fn apply_scrub(
         quarantined,
         deferred,
     })
+}
+
+/// A corrupt copy the policy kept out of quarantine.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WithheldQuarantine {
+    pub replica: ReplicaId,
+    pub blob: BlobId,
+}
+
+/// What one blob is owed after a policy-gated scrub pass.
+///
+/// Reported **once per blob**, however many of its copies the pass withheld, so
+/// a consumer sizing replacement work can sum [`BlobDeficit::replica_deficit`]
+/// across blobs without over-counting a blob that lost several copies in the
+/// same pass: the shortfall after the pass is the same whether one copy or
+/// three stopped counting.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlobDeficit {
+    pub blob: BlobId,
+    /// The blob's counted replicas once its withheld copies stopped counting.
+    pub verified_replica_count: usize,
+    /// How many more counted replicas the policy asks of that blob.
+    pub replica_deficit: usize,
+}
+
+/// What one policy-gated scrub pass changed, and what the policy refused.
+///
+/// [`apply_scrub`] records what the read-backs found. This adds the
+/// consequence an operator has to act on: which blobs a quarantine would push
+/// below their policy requirement, so the deficit is visible instead of
+/// discovered later.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GatedScrubReport {
+    /// The underlying scrub report.
+    pub scrub: ScrubReport,
+    /// Corrupt replicas the policy kept out of quarantine.
+    pub withheld: Vec<WithheldQuarantine>,
+    /// Copies that were already `Quarantined` before the pass, with the blob
+    /// they belong to. They are damaged and uncounted like a withheld copy, but
+    /// the policy did not withhold anything here: the operator had set the copy
+    /// aside already, so it is not a stored copy the gate kept in place.
+    pub already_quarantined: Vec<(ReplicaId, BlobId)>,
+    /// One entry per blob that has a withheld copy or a copy already in
+    /// quarantine, naming the replacement it is owed.
+    pub blob_deficits: Vec<BlobDeficit>,
+    /// The policy evaluated against the whole snapshot this pass produced.
+    pub policy: PolicyReport,
+}
+
+/// Apply a scrub pass, quarantining a corrupt copy only when its blob still
+/// meets the policy without it.
+///
+/// [`apply_scrub`] quarantines every corrupt copy. The PRD's initial
+/// acceptance criteria (REQ-STO-009) additionally require that quarantine
+/// never reduce an object's verified replica count below its policy: a healthy
+/// verified copy must exist, or re-replication must be triggered first.
+///
+/// Both versions stop a corrupt copy from counting, so the gate is not about
+/// durability arithmetic. It decides the lifecycle commitment: a `Quarantined`
+/// copy is one an operator has set aside, and a drain refuses to migrate it
+/// ([`storage_migration`]'s `UnmovableReplica`). When the blob is already at
+/// its requirement, setting a copy aside would quietly turn "held aside for
+/// inspection" into "this archive has one copy too few", so the pass
+/// **withholds** the quarantine instead: the copy keeps the lifecycle state it
+/// had before the scrub, stays corrupt and uncounted, and the blob's shortfall
+/// is reported once per blob in [`GatedScrubReport::blob_deficits`] and
+/// [`GatedScrubReport::policy`] as the replacement it is owed.
+///
+/// A copy that was **already** `Quarantined` before the pass is not withheld by
+/// the gate: it is listed in [`GatedScrubReport::already_quarantined`] instead,
+/// so a consumer reading `withheld` does not mistake a copy already set aside
+/// for a stored one the policy kept in place. Such a copy still leaves its blob
+/// short, so that blob's replacement is owed in [`GatedScrubReport::blob_deficits`].
+///
+/// A copy whose quarantine the model forbids is still reported in
+/// [`ScrubReport::deferred`], never forced either way.
+pub fn apply_gated_scrub(
+    policy: &StoragePolicy,
+    snapshot: &StorageSnapshot,
+    observations: &[ScrubObservation],
+) -> Result<GatedScrubReport, IntegrityError> {
+    let mut scrub = apply_scrub(snapshot, observations)?;
+    let mut withheld = Vec::new();
+    let mut already_quarantined = Vec::new();
+
+    for replica_id in &scrub.corrupt {
+        let Some(scrubbed) = scrub
+            .snapshot
+            .replicas
+            .iter()
+            .find(|replica| &replica.id == replica_id)
+            .cloned()
+        else {
+            continue;
+        };
+        if scrubbed.state != ReplicaState::Quarantined {
+            continue;
+        }
+        let blob = blob_snapshot(&scrub.snapshot, &scrubbed.blob);
+        let blob_report = evaluate(policy, &blob).map_err(IntegrityError::Policy)?;
+        if blob_report.status == PolicyStatus::Compliant {
+            continue;
+        }
+        let Some(before) = snapshot
+            .replicas
+            .iter()
+            .find(|replica| &replica.id == replica_id)
+        else {
+            continue;
+        };
+        // A copy the operator had already set aside is not a quarantine this
+        // policy refused: it is already quarantined, so reporting it as withheld
+        // would claim it is a stored copy the policy kept in place.
+        if before.state == ReplicaState::Quarantined {
+            scrub.quarantined.retain(|id| id != replica_id);
+            already_quarantined.push((replica_id.clone(), scrubbed.blob));
+            continue;
+        }
+        if let Some(held) = scrub
+            .snapshot
+            .replicas
+            .iter_mut()
+            .find(|candidate| &candidate.id == replica_id)
+        {
+            held.state = before.state.clone();
+        }
+        scrub.quarantined.retain(|id| id != replica_id);
+        withheld.push(WithheldQuarantine {
+            replica: replica_id.clone(),
+            blob: scrubbed.blob,
+        });
+    }
+
+    let mut blob_deficits: Vec<BlobDeficit> = Vec::new();
+    for withheld_copy in withheld
+        .iter()
+        .map(|held| &held.blob)
+        .chain(already_quarantined.iter().map(|(_, blob)| blob))
+    {
+        if blob_deficits
+            .iter()
+            .any(|deficit| &deficit.blob == withheld_copy)
+        {
+            continue;
+        }
+        let blob = blob_snapshot(&scrub.snapshot, withheld_copy);
+        let blob_report = evaluate(policy, &blob).map_err(IntegrityError::Policy)?;
+        blob_deficits.push(BlobDeficit {
+            blob: withheld_copy.clone(),
+            verified_replica_count: blob_report.verified_replica_count,
+            replica_deficit: blob_report.replica_deficit,
+        });
+    }
+
+    let policy_report = evaluate(policy, &scrub.snapshot).map_err(IntegrityError::Policy)?;
+    Ok(GatedScrubReport {
+        scrub,
+        withheld,
+        already_quarantined,
+        blob_deficits,
+        policy: policy_report,
+    })
+}
+
+/// The replicas of one blob, with the full resource inventory kept so resource
+/// eligibility is judged on the same snapshot.
+fn blob_snapshot(snapshot: &StorageSnapshot, blob: &BlobId) -> StorageSnapshot {
+    StorageSnapshot {
+        resources: snapshot.resources.clone(),
+        replicas: snapshot
+            .replicas
+            .iter()
+            .filter(|replica| &replica.blob == blob)
+            .cloned()
+            .collect(),
+    }
 }
 
 /// A corrupt replica and the counted copy it can be restored from.
@@ -419,7 +605,7 @@ mod tests {
 
     use super::{
         IntegrityError, RepairAction, RepairCommit, RepairResult, ScrubObservation, ScrubOutcome,
-        apply_scrub, commit_repair, plan_repairs,
+        apply_gated_scrub, apply_scrub, commit_repair, plan_repairs,
     };
 
     fn id(value: &str) -> ReplicaId {
@@ -820,6 +1006,236 @@ mod tests {
         assert_eq!(
             apply_scrub(&fixture(), &[corrupt("ghost", 1)]).unwrap_err(),
             IntegrityError::UnknownReplica(id("ghost"))
+        );
+    }
+
+    #[test]
+    fn a_corrupt_copy_is_quarantined_when_the_blob_still_meets_its_policy() {
+        let snapshot = StorageSnapshot {
+            resources: vec![
+                resource("north", "north"),
+                resource("south", "south"),
+                resource("east", "east"),
+            ],
+            replicas: vec![
+                replica("r1", "blob-a", "north"),
+                replica("r2", "blob-a", "south"),
+                replica("r3", "blob-a", "east"),
+            ],
+        };
+
+        let gated = apply_gated_scrub(&policy(2), &snapshot, &[corrupt("r1", 10)]).unwrap();
+
+        assert!(gated.withheld.is_empty());
+        assert_eq!(gated.scrub.quarantined, vec![id("r1")]);
+        assert_eq!(
+            find(&gated.scrub.snapshot, "r1").state,
+            ReplicaState::Quarantined
+        );
+        assert_eq!(gated.policy.verified_replica_count, 2);
+        assert_eq!(gated.policy.status, PolicyStatus::Compliant);
+    }
+
+    #[test]
+    fn quarantine_is_withheld_when_it_would_drop_the_blob_below_its_minimum() {
+        let gated = apply_gated_scrub(&policy(2), &fixture(), &[corrupt("r1", 10)]).unwrap();
+
+        assert_eq!(
+            gated.withheld,
+            vec![super::WithheldQuarantine {
+                replica: id("r1"),
+                blob: BlobId("blob-a".into()),
+            }]
+        );
+        assert_eq!(
+            gated.blob_deficits,
+            vec![super::BlobDeficit {
+                blob: BlobId("blob-a".into()),
+                verified_replica_count: 1,
+                replica_deficit: 1,
+            }]
+        );
+        assert!(gated.scrub.quarantined.is_empty());
+        let r1 = find(&gated.scrub.snapshot, "r1");
+        assert_eq!(
+            r1.state,
+            ReplicaState::Verified,
+            "the lifecycle state the copy had before the scrub is kept"
+        );
+        assert_eq!(r1.integrity, IntegrityStatus::Corrupt);
+        assert!(
+            !counts_toward_durability(r1),
+            "a withheld copy is still damaged and never counts"
+        );
+        assert_eq!(gated.scrub.corrupt, vec![id("r1")]);
+        assert_eq!(gated.policy.replica_deficit, 1);
+        assert_eq!(gated.policy.status, PolicyStatus::Deficit);
+    }
+
+    #[test]
+    fn a_withheld_quarantine_still_allows_the_copy_to_be_repaired() {
+        let gated = apply_gated_scrub(&policy(2), &fixture(), &[corrupt("r1", 10)]).unwrap();
+        let snapshot = gated.scrub.snapshot;
+
+        let plan = plan_repairs(&snapshot);
+        assert_eq!(plan.actions.len(), 1);
+        assert_eq!(plan.actions[0].target, id("r1"));
+        assert_eq!(plan.actions[0].source, id("r2"));
+
+        let restored = restored(&snapshot, &plan.actions[0], 99);
+        assert!(counts_toward_durability(find(&restored, "r1")));
+        assert_eq!(
+            evaluate(&policy(2), &restored).unwrap().status,
+            PolicyStatus::Compliant
+        );
+    }
+
+    #[test]
+    fn withholding_one_copy_leaves_the_other_blobs_quarantine_undisturbed() {
+        let snapshot = StorageSnapshot {
+            resources: vec![
+                resource("north", "north"),
+                resource("south", "south"),
+                resource("east", "east"),
+            ],
+            replicas: vec![
+                replica("a1", "blob-a", "north"),
+                replica("a2", "blob-a", "south"),
+                replica("b1", "blob-b", "north"),
+                replica("b2", "blob-b", "south"),
+                replica("b3", "blob-b", "east"),
+            ],
+        };
+
+        let gated = apply_gated_scrub(
+            &policy(2),
+            &snapshot,
+            &[corrupt("a1", 10), corrupt("b1", 10)],
+        )
+        .unwrap();
+
+        assert_eq!(
+            gated.withheld,
+            vec![super::WithheldQuarantine {
+                replica: id("a1"),
+                blob: BlobId("blob-a".into()),
+            }],
+            "blob-a is at its minimum, blob-b still has a spare copy"
+        );
+        assert_eq!(
+            gated.blob_deficits,
+            vec![super::BlobDeficit {
+                blob: BlobId("blob-a".into()),
+                verified_replica_count: 1,
+                replica_deficit: 1,
+            }]
+        );
+        assert_eq!(gated.scrub.quarantined, vec![id("b1")]);
+        assert_eq!(
+            find(&gated.scrub.snapshot, "a1").state,
+            ReplicaState::Verified
+        );
+        assert_eq!(
+            find(&gated.scrub.snapshot, "b1").state,
+            ReplicaState::Quarantined
+        );
+    }
+
+    #[test]
+    fn a_blob_that_loses_two_copies_is_owed_one_deficit() {
+        let snapshot = StorageSnapshot {
+            resources: vec![
+                resource("north", "north"),
+                resource("south", "south"),
+                resource("east", "east"),
+            ],
+            replicas: vec![
+                replica("r1", "blob-a", "north"),
+                replica("r2", "blob-a", "south"),
+                replica("r3", "blob-a", "east"),
+            ],
+        };
+
+        let gated = apply_gated_scrub(
+            &policy(2),
+            &snapshot,
+            &[corrupt("r1", 10), corrupt("r2", 10)],
+        )
+        .unwrap();
+
+        assert_eq!(
+            gated.withheld,
+            vec![
+                super::WithheldQuarantine {
+                    replica: id("r1"),
+                    blob: BlobId("blob-a".into()),
+                },
+                super::WithheldQuarantine {
+                    replica: id("r2"),
+                    blob: BlobId("blob-a".into()),
+                },
+            ]
+        );
+        assert_eq!(
+            gated.blob_deficits,
+            vec![super::BlobDeficit {
+                blob: BlobId("blob-a".into()),
+                verified_replica_count: 1,
+                replica_deficit: 1,
+            }],
+            "one shortfall is reported once, not once per withheld copy"
+        );
+        let summed: usize = gated
+            .blob_deficits
+            .iter()
+            .map(|deficit| deficit.replica_deficit)
+            .sum();
+        assert_eq!(summed, gated.policy.replica_deficit);
+    }
+
+    #[test]
+    fn a_copy_already_in_quarantine_is_not_reported_as_withheld() {
+        let mut snapshot = fixture();
+        snapshot.replicas[1].state = ReplicaState::Quarantined;
+
+        let gated = apply_gated_scrub(&policy(2), &snapshot, &[corrupt("r2", 10)]).unwrap();
+
+        assert!(
+            gated.withheld.is_empty(),
+            "the policy did not keep a copy already in quarantine out of it"
+        );
+        assert_eq!(
+            gated.already_quarantined,
+            vec![(id("r2"), BlobId("blob-a".into()))]
+        );
+        assert_eq!(
+            find(&gated.scrub.snapshot, "r2").state,
+            ReplicaState::Quarantined
+        );
+        assert_eq!(
+            gated.blob_deficits,
+            vec![super::BlobDeficit {
+                blob: BlobId("blob-a".into()),
+                verified_replica_count: 1,
+                replica_deficit: 1,
+            }],
+            "a copy set aside already still leaves its blob short"
+        );
+    }
+
+    #[test]
+    fn a_forbidden_quarantine_is_not_reported_as_withheld() {
+        let mut snapshot = fixture();
+        snapshot.replicas[0].state = ReplicaState::Writing;
+
+        let gated = apply_gated_scrub(&policy(2), &snapshot, &[corrupt("r1", 10)]).unwrap();
+
+        assert!(gated.withheld.is_empty());
+        assert!(gated.blob_deficits.is_empty());
+        assert_eq!(gated.scrub.deferred.len(), 1);
+        assert_eq!(
+            find(&gated.scrub.snapshot, "r1").state,
+            ReplicaState::Writing
         );
     }
 }

@@ -24,4 +24,4 @@ Ukiyo is a privacy-first personal and family archive designed for encrypted medi
 - tests: contract, failure-injection, migration and recovery
 
 ## Status
-Requirements and architecture first. Initial implementation target: storage resilience core, local and simulated backends.
+Requirements and architecture first. The first storage provider is an S3-compatible object store. Local filesystem and simulated backends remain development and test adapters.

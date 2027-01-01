@@ -340,6 +340,15 @@ fn encode_identifier(identifier: &str) -> Option<String> {
 /// adapter could have written, so a file placed in the blob directory by
 /// anything else is skipped by [`BlobBackend::list`] instead of being reported
 /// as a blob.
+///
+/// Only a name this adapter could have written decodes: the identifier the
+/// bytes yield is re-encoded and compared with the input, so a literal byte the
+/// encoder escapes (an uppercase letter, a `.`, a space) or a lowercase percent
+/// escape is rejected instead of reported. Without that comparison a file placed
+/// in the blob directory by anything else would be listed as a blob the adapter
+/// can never read back ([`BlobBackend::get`] encodes the identifier again and
+/// looks for a different name). Comparing the round trip keeps the two functions
+/// exact inverses without restating the encoder's character set.
 fn decode_identifier(encoded: &str) -> Option<String> {
     if encoded.is_empty() {
         return None;
@@ -358,7 +367,11 @@ fn decode_identifier(encoded: &str) -> Option<String> {
         decoded.push(high << 4 | low);
         index += 3;
     }
-    String::from_utf8(decoded).ok()
+    let identifier = String::from_utf8(decoded).ok()?;
+    if encode_identifier(&identifier)? != encoded {
+        return None;
+    }
+    Some(identifier)
 }
 
 /// The value of one uppercase hexadecimal digit, as [`encode_identifier`] emits.
@@ -667,6 +680,49 @@ mod tests {
         assert_eq!(decode_identifier(""), None);
         assert_eq!(decode_identifier("blob%2"), None);
         assert_eq!(decode_identifier("blob%zz"), None);
+    }
+
+    /// A name this adapter could not have written decodes to nothing, so
+    /// `list` never reports a file it holds no blob for.
+    #[test]
+    fn decoding_refuses_a_name_the_adapter_could_not_have_written() {
+        // Uppercase is escaped by the encoder, so a literal one cannot be ours.
+        assert_eq!(decode_identifier("Blob"), None);
+        // Neither can a separator, a space, or a dot in a literal position.
+        assert_eq!(decode_identifier("a/b"), None);
+        assert_eq!(decode_identifier("a b"), None);
+        assert_eq!(decode_identifier("a.b"), None);
+        // A percent escape is uppercase hexadecimal; the encoder never emits the
+        // lowercase form, which decodes to the same identifier.
+        assert_eq!(decode_identifier("blob%2f"), None);
+        // The escaped name for the same identifier is still the adapter's own.
+        assert_eq!(decode_identifier("%42lob").unwrap(), "Blob");
+    }
+
+    #[test]
+    fn a_file_the_adapter_did_not_write_is_not_listed_as_a_blob() {
+        let root = root("stray");
+        let mut backend = LocalFsBackend::open(root.clone());
+        backend.put(&blob("real"), b"payload").unwrap();
+        // A stored file whose stem cannot be an encoding this adapter produced.
+        fs::write(root.join("blobs").join("Stray.blob"), b"not ours").unwrap();
+        fs::write(root.join("blobs").join("has space.blob"), b"not ours").unwrap();
+
+        assert_eq!(
+            backend.list().unwrap(),
+            vec![StoredBlob {
+                blob: blob("real"),
+                size_bytes: 7
+            }],
+            "a file the adapter could not have written must not be listed as a blob"
+        );
+        // And the identifier it would have decoded to is not readable, so
+        // listing and reading agree.
+        assert!(matches!(
+            backend.get(&blob("Stray")),
+            Err(BackendError::NotFound { .. })
+        ));
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

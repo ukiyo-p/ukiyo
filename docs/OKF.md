@@ -1,3 +1,17 @@
+---
+format: OKF-1
+id: ukiyo-okf
+version: 1
+status: proposed
+created: 2026-11-29
+updated: 2026-12-29T17:50:00Z
+author: AI-generated (Grok)
+generator: Grok Build
+human_reviewed: false
+reviewer: null
+review_date: null
+---
+
 # OKF — Ukiyo Open Knowledge Format
 
 OKF is Ukiyo's document provenance and review metadata convention. Every substantive project document should carry this metadata block near the beginning.
