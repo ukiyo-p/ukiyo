@@ -11,6 +11,7 @@
 //! `list` results.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use s3_adapter::{S3Backend, S3Config};
 use storage_backend::BlobBackend;
@@ -18,25 +19,28 @@ use storage_contract::Conformance;
 
 static RUN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+/// Differs between processes, so a repeated run never reuses the prefix a
+/// failed earlier run left behind.
+fn process_token() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    format!("{}-{nanos}", std::process::id())
+}
+
 /// One rule's run: a factory over a prefix of its own, and that prefix so the
 /// blobs can be removed afterwards.
 struct Run {
     conformance: Conformance<'static>,
-    prefix: String,
+    config: S3Config,
 }
 
-impl Run {
-    /// Remove every object this rule wrote, so a repeated run starts from an
-    /// empty prefix and the bucket does not accumulate test payloads.
-    fn cleanup(self) {
-        let Ok(config) = S3Config::from_env() else {
-            return;
-        };
-        let config = S3Config {
-            prefix: self.prefix,
-            ..config
-        };
-        let Ok(mut backend) = S3Backend::connect(&config) else {
+/// Remove every object this rule wrote, so a repeated run starts from an
+/// empty prefix and the bucket does not accumulate test payloads. Running on
+/// drop means a rule that panics still cleans up.
+impl Drop for Run {
+    fn drop(&mut self) {
+        let Ok(mut backend) = S3Backend::connect(&self.config) else {
             return;
         };
         let Ok(stored) = backend.list() else {
@@ -57,7 +61,11 @@ fn run(rule: &str) -> Option<Run> {
         return None;
     };
     let nonce = RUN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    config.prefix = format!("{}/conformance-{rule}-{nonce}", config.prefix);
+    config.prefix = format!(
+        "{}/conformance-{rule}-{}-{nonce}",
+        config.prefix,
+        process_token()
+    );
     // The suite itself is the evidence for durable reopen on this gateway.
     config.durable_reopen = true;
 
@@ -71,7 +79,6 @@ fn run(rule: &str) -> Option<Run> {
     }
 
     let make = config.clone();
-    let prefix = config.prefix.clone();
     Some(Run {
         conformance: Conformance {
             name: "s3",
@@ -84,7 +91,7 @@ fn run(rule: &str) -> Option<Run> {
                 ) as Box<dyn BlobBackend>
             }),
         },
-        prefix,
+        config,
     })
 }
 
@@ -95,7 +102,6 @@ macro_rules! conformance_rule {
         fn $test() {
             let Some(run) = run($rule) else { return };
             $call(&run.conformance);
-            run.cleanup();
         }
     };
 }
