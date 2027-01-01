@@ -979,6 +979,83 @@ fn a_scrub_whose_findings_were_never_applied_is_refused() {
     );
 }
 
+fn scrubbed_north(outcome: ScrubOutcome) -> (StorageSnapshot, storage_integrity::GatedScrubReport) {
+    let snapshot = snapshot_with(vec![
+        replica("b1.n", "b1", "north"),
+        replica("b1.s", "b1", "south"),
+    ]);
+    let scrub = apply_gated_scrub(
+        &policy(2),
+        &snapshot,
+        &[ScrubObservation {
+            replica: ReplicaId("b1.n".into()),
+            outcome,
+            observed_at_unix: 900,
+        }],
+    )
+    .expect("gated scrub");
+    (snapshot, scrub)
+}
+
+fn view_against(
+    snapshot: &StorageSnapshot,
+    scrub: &storage_integrity::GatedScrubReport,
+) -> Result<ProtectionStatus, StatusError> {
+    let ledger = ledger_min(&["b1"], 2);
+    view(&Subsystems {
+        snapshot,
+        ledger: &ledger,
+        scrub: Some(scrub),
+        migrations: &[],
+        drains: &[],
+        journal: None,
+        admission: None,
+        replication: None,
+    })
+}
+
+#[test]
+fn a_scrub_whose_corrupt_copy_was_since_repaired_still_renders() {
+    let (_, scrub) = scrubbed_north(ScrubOutcome::Corrupt);
+    let mut repaired = scrub.scrub.snapshot.clone();
+    let north = &mut repaired.replicas[0];
+    north.integrity = IntegrityStatus::Healthy;
+    north.availability = AvailabilityStatus::Available;
+    north.state = ReplicaState::Verified;
+    north.verification = VerificationStatus::Verified;
+    north.last_write_unix = Some(950);
+    north.last_existence_check_unix = Some(950);
+
+    let status = view_against(&repaired, &scrub).expect("a repaired copy is newer than the scrub");
+
+    assert!(status.render().contains("b1"));
+}
+
+#[test]
+fn a_scrub_whose_unreadable_finding_was_never_applied_is_refused() {
+    let (snapshot, scrub) = scrubbed_north(ScrubOutcome::Unreadable {
+        reason: "device timed out".into(),
+    });
+
+    assert_eq!(
+        view_against(&snapshot, &scrub),
+        Err(StatusError::ScrubNotApplied {
+            replica: ReplicaId("b1.n".into())
+        })
+    );
+}
+
+#[test]
+fn a_scrub_whose_unreadable_finding_was_applied_renders() {
+    let (_, scrub) = scrubbed_north(ScrubOutcome::Unreadable {
+        reason: "device timed out".into(),
+    });
+
+    let status = view_against(&scrub.scrub.snapshot, &scrub).expect("applied scrub renders");
+
+    assert!(status.render().contains("device timed out"));
+}
+
 #[test]
 fn a_key_in_a_subsystem_reason_is_replaced_and_counted() {
     let snapshot = snapshot_with(vec![replica("b1.n", "b1", "north")]);

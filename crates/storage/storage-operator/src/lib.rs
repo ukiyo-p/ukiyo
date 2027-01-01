@@ -573,8 +573,9 @@ pub enum StatusError {
     StaleScrubBlob { blob: BlobId },
     /// A scrub report names a replica absent from the snapshot.
     StaleScrubReplica { replica: ReplicaId },
-    /// A scrub report found a copy corrupt that the snapshot being measured still
-    /// records as intact.
+    /// A scrub report found a copy corrupt or unreadable that the snapshot being
+    /// measured still records as intact or available, and nothing has written to
+    /// that copy since the pass.
     ///
     /// The view measures the snapshot and uses the report to annotate it, so a
     /// pass that was never applied would report one copy as both counted and
@@ -965,6 +966,34 @@ pub enum AccessError {
     },
 }
 
+/// Whether the measured snapshot shows a scrub finding, or has moved on from it.
+///
+/// A finding is reflected when `damaged` holds for the replica in `measured`.
+/// It has also been dealt with when a repair or reconciliation wrote to the
+/// replica after the scrub: the scrub itself never touches those timestamps, so
+/// a later one proves the snapshot is newer than the pass, not that the pass
+/// was skipped.
+fn finding_reflected(
+    measured: &StorageSnapshot,
+    scrubbed: &StorageSnapshot,
+    replica: &ReplicaId,
+    damaged: impl Fn(&storage_model::Replica) -> bool,
+) -> bool {
+    let find = |snapshot: &'_ StorageSnapshot| {
+        snapshot
+            .replicas
+            .iter()
+            .find(|candidate| &candidate.id == replica)
+            .cloned()
+    };
+    let (Some(now), Some(then)) = (find(measured), find(scrubbed)) else {
+        return false;
+    };
+    damaged(&now)
+        || now.last_write_unix > then.last_write_unix
+        || now.last_existence_check_unix > then.last_existence_check_unix
+}
+
 /// Build the operator's view.
 ///
 /// `now_unix` is supplied by the caller, as every other crate in this workspace
@@ -1078,10 +1107,18 @@ pub fn protection_status(
             }
         }
         for replica in &report.scrub.corrupt {
-            let recorded = snapshot.replicas.iter().any(|candidate| {
-                &candidate.id == replica && candidate.integrity == IntegrityStatus::Corrupt
-            });
-            if !recorded {
+            if !finding_reflected(snapshot, &report.scrub.snapshot, replica, |candidate| {
+                candidate.integrity == IntegrityStatus::Corrupt
+            }) {
+                return Err(StatusError::ScrubNotApplied {
+                    replica: replica.clone(),
+                });
+            }
+        }
+        for (replica, _) in &report.scrub.unreadable {
+            if !finding_reflected(snapshot, &report.scrub.snapshot, replica, |candidate| {
+                candidate.availability == AvailabilityStatus::Unavailable
+            }) {
                 return Err(StatusError::ScrubNotApplied {
                     replica: replica.clone(),
                 });
