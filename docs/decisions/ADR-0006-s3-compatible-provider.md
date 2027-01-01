@@ -2,14 +2,14 @@
 format: OKF-1
 id: adr-0006-s3-compatible-provider
 version: 3
-status: proposed
+status: accepted
 created: 2026-12-29
 updated: 2027-01-01T13:39:55Z
 author: AI-generated (Grok, Claude)
 generator: Grok Build, Claude Code
-human_reviewed: false
-reviewer: null
-review_date: null
+human_reviewed: true
+reviewer: macmiranda
+review_date: 2027-01-01
 ---
 
 # ADR-0006: First storage provider is an S3-compatible object store
