@@ -34,6 +34,9 @@ use storage_policy::{PolicyReport, StoragePolicy, counts_toward_durability, eval
 /// The record tag that opens a document, and the version it declares.
 const FORMAT_TAG: &str = "ukiyo-export-1";
 
+/// The record tag that closes a document and carries the record count.
+const TRAILER_TAG: &str = "T";
+
 /// Longest identifier, label or domain value the format will carry. An armoured
 /// key is never this short, so this bound is what keeps a key block out of a field
 /// a caller tried to misuse.
@@ -87,6 +90,8 @@ pub enum ExportError {
     InvalidRequirement { blob: String },
     /// The document holds no record at all.
     Empty,
+    /// The document has no trailer, so it may have been cut short.
+    Truncated,
 }
 
 /// Why one copy an export recorded could not be confirmed in the surviving
@@ -241,8 +246,17 @@ impl ExportDocument {
         if text.is_empty() {
             return Err(ExportError::Empty);
         }
+        if !text.ends_with('\n') {
+            return Err(ExportError::MalformedRecord {
+                line: text.lines().count(),
+                reason: "missing final newline",
+            });
+        }
 
         let mut generated_at_unix = None;
+        let mut trailer: Option<(usize, u64)> = None;
+        let mut records = 0_u64;
+        let mut records_after_trailer = false;
         let mut resources: BTreeMap<ResourceId, StorageResource> = BTreeMap::new();
         let mut requirements: BTreeMap<BlobId, StoragePolicy> = BTreeMap::new();
         let mut copies: BTreeMap<ReplicaId, Replica> = BTreeMap::new();
@@ -257,7 +271,23 @@ impl ExportDocument {
                 });
             }
             let fields: Vec<&str> = line.split('\t').collect();
+            if trailer.is_some() && fields[0] != TRAILER_TAG {
+                records_after_trailer = true;
+            }
+            if matches!(fields[0], "R" | "D" | "P" | "C") {
+                records += 1;
+            }
             match fields[0] {
+                TRAILER_TAG => {
+                    if trailer.is_some() {
+                        return Err(ExportError::MalformedRecord {
+                            line: number,
+                            reason: "duplicate trailer",
+                        });
+                    }
+                    expect_fields(&fields, 2, number)?;
+                    trailer = Some((number, parse_number(fields[1], number)?));
+                }
                 FORMAT_TAG => {
                     if generated_at_unix.is_some() {
                         return Err(ExportError::DuplicateHeader);
@@ -345,6 +375,19 @@ impl ExportDocument {
         }
 
         let generated_at_unix = generated_at_unix.ok_or(ExportError::MissingHeader)?;
+        let (trailer_line, declared) = trailer.ok_or(ExportError::Truncated)?;
+        if records_after_trailer {
+            return Err(ExportError::MalformedRecord {
+                line: trailer_line,
+                reason: "record after the trailer",
+            });
+        }
+        if declared != records {
+            return Err(ExportError::MalformedRecord {
+                line: trailer_line,
+                reason: "record count does not match the trailer",
+            });
+        }
         for (resource, listed) in domains {
             let Some(known) = resources.get_mut(&resource) else {
                 return Err(ExportError::UnknownResource {
@@ -426,6 +469,9 @@ impl ExportDocument {
                 &replica.size_bytes.to_string(),
             ]));
         }
+
+        let records = lines.len() - 1;
+        lines.push(join(&[TRAILER_TAG, &records.to_string()]));
 
         Ok(lines.join("\n") + "\n")
     }
@@ -527,11 +573,19 @@ impl ExportDocument {
                 });
             }
 
+            let payload_matches: Vec<Replica> = surviving
+                .into_iter()
+                .filter(|candidate| {
+                    self.copies
+                        .get(&candidate.id)
+                        .is_none_or(|recorded| recorded.size_bytes == candidate.size_bytes)
+                })
+                .collect();
             let evaluation = evaluate(
                 requirement,
                 &StorageSnapshot {
                     resources: observed.resources.clone(),
-                    replicas: surviving,
+                    replicas: payload_matches,
                 },
             )
             .map_err(|_| ExportError::InvalidRequirement {
@@ -944,6 +998,78 @@ mod tests {
         ExportDocument::new(1_700_000_100, &snapshot, &requirements).unwrap()
     }
 
+    /// Insert records ahead of the trailer and restate the count, so a test can
+    /// reach the check it is about without tripping the truncation guard.
+    fn with_extra_records(text: &str, extra: &[&str]) -> String {
+        let mut lines: Vec<String> = text
+            .lines()
+            .filter(|line| !line.starts_with("T\t"))
+            .map(str::to_owned)
+            .collect();
+        lines.extend(extra.iter().map(|line| (*line).to_owned()));
+        let records = lines.len() - 1;
+        lines.push(format!("T\t{records}"));
+        lines.join("\n") + "\n"
+    }
+
+    #[test]
+    fn a_document_cut_at_a_line_boundary_is_refused() {
+        let text = exported().render().unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let without_last_record = lines[..lines.len() - 2].join("\n") + "\n";
+
+        assert_eq!(
+            ExportDocument::parse(&without_last_record),
+            Err(ExportError::Truncated)
+        );
+    }
+
+    #[test]
+    fn a_document_with_its_trailer_removed_or_miscounted_is_refused() {
+        let text = exported().render().unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let dropped_record = [&lines[..lines.len() - 2], &lines[lines.len() - 1..]]
+            .concat()
+            .join("\n")
+            + "\n";
+
+        assert_eq!(
+            ExportDocument::parse(&dropped_record),
+            Err(ExportError::MalformedRecord {
+                line: lines.len() - 1,
+                reason: "record count does not match the trailer"
+            })
+        );
+    }
+
+    #[test]
+    fn a_document_cut_inside_a_record_is_refused() {
+        let text = exported().render().unwrap();
+        let torn = &text[..text.len() - 6];
+
+        assert_eq!(
+            ExportDocument::parse(torn),
+            Err(ExportError::MalformedRecord {
+                line: torn.lines().count(),
+                reason: "missing final newline"
+            })
+        );
+    }
+
+    #[test]
+    fn a_record_after_the_trailer_is_refused() {
+        let mut text = exported().render().unwrap();
+        text.push_str("D\tnas\tsite\tsouth\n");
+
+        assert!(matches!(
+            ExportDocument::parse(&text),
+            Err(ExportError::MalformedRecord {
+                reason: "record after the trailer",
+                ..
+            })
+        ));
+    }
+
     #[test]
     fn a_document_survives_a_render_and_parse_round_trip() {
         let document = exported();
@@ -1048,8 +1174,7 @@ mod tests {
     #[test]
     fn a_domain_or_copy_naming_an_unlisted_resource_is_refused() {
         let document = exported();
-        let mut text = document.render().unwrap();
-        text.push_str("D\tattic\tsite\tnorth\n");
+        let text = with_extra_records(&document.render().unwrap(), &["D\tattic\tsite\tnorth"]);
 
         assert_eq!(
             ExportDocument::parse(&text),
@@ -1233,12 +1358,23 @@ mod tests {
             })
         );
         assert!(!report.blobs.first().unwrap().is_intact());
-        // Durability counting knows nothing about sizes, which is exactly why the
-        // per-copy finding exists: compliant here, unconfirmed there.
-        assert_eq!(
-            report.blobs.first().unwrap().evaluation.status,
-            PolicyStatus::Compliant
-        );
+        assert_eq!(report.blobs.first().unwrap().evaluation.replica_deficit, 1);
+        assert_eq!(report.short_blobs(), vec![BlobId("blob-a".into())]);
+    }
+
+    #[test]
+    fn a_blob_whose_every_copy_changed_size_is_reported_short() {
+        let snapshot = archive().0;
+        let document = exported();
+        let mut survivors = snapshot.clone();
+        for replica in &mut survivors.replicas {
+            replica.size_bytes = 1;
+        }
+
+        let report = document.verify_against(&survivors).unwrap();
+
+        assert_eq!(report.blobs.first().unwrap().evaluation.replica_deficit, 2);
+        assert_eq!(report.short_blobs(), vec![BlobId("blob-a".into())]);
     }
 
     #[test]

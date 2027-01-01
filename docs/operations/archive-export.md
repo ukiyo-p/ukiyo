@@ -26,7 +26,7 @@ reconcile state and resume repair.
 
 ## Record layout
 
-One record per line, fields separated by a tab, terminated by a newline. Five
+One record per line, fields separated by a tab, terminated by a newline. Six
 record kinds; a line whose first field is none of them fails the parse.
 
 | Record | Fields |
@@ -36,6 +36,13 @@ record kinds; a line whose first field is none of them fails the parse.
 | `D` | `resource_id` `domain_kind` `domain_value` |
 | `P` | `blob_id` `minimum_verified_replicas` `required_domain_kinds` `allowed_classes` |
 | `C` | `replica_id` `blob_id` `resource_id` `state` `verification` `integrity` `availability` `verified_at` `last_existence_check` `last_read` `last_write` `size_bytes` |
+| `T` | `record_count` |
+
+`T` is the trailer and the last line. `record_count` is the number of `R`, `D`, `P`
+and `C` records before it. A reader refuses a document that does not end in a
+newline, has no trailer, has a count that disagrees with what it read, or has a
+record after the trailer, so a file cut short at a line boundary cannot pass for a
+complete inventory.
 
 An empty field is an absent optional or an empty list. Lists are `;`-joined.
 Enum values are the lowercase tags used by the code (`warm`, `online`,
@@ -64,10 +71,10 @@ the recovery path rather than the repair path.
 A copy is confirmed only when the surviving inventory holds that replica identity,
 on the resource the export names, at the size that was verified, and the copy
 counts toward durability. Otherwise it is reported `Absent`, `ResourceAbsent`,
-`Relocated`, `SizeChanged` or `NotDurable`. The per-copy finding is separate from
-the policy result on purpose: durability counting tracks states, not sizes, so a
-payload that changed underneath a still-"verified" record is compliant by one
-measure and unconfirmed by the other. Both are reported.
+`Relocated`, `SizeChanged` or `NotDurable`. A copy whose size changed is not the
+payload the export describes, so it is left out of the policy evaluation as well:
+a blob whose every surviving copy has the wrong size is reported short, not
+compliant.
 
 ## Key material
 
