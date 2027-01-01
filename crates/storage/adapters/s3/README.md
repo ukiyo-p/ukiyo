@@ -172,7 +172,8 @@ is archived), verifies it against a SHA-256 pinned in the script, starts its S3 
 on loopback, points the adapter at a throwaway bucket with generated test-only
 credentials, runs the nine rules, and stops the gateway on the way out. Nothing
 is written outside the download cache, a temporary working directory, and the
-bucket. Wiring this into CI is #104, not this crate.
+bucket. CI runs the same script in the `s3-conformance` job of
+`.github/workflows/cargo-test.yml` (#104).
 
 Each rule runs under its own prefix, so rules cannot see each other's blobs even
 when they run in parallel in one bucket — several rules assert on exact `list`
