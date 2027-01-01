@@ -732,7 +732,7 @@ impl AlbumKeyring {
             owner: owner.identity.clone(),
             epochs: BTreeMap::new(),
         };
-        if endorsement.version != WrappingVersion(1) {
+        if endorsement.version != WrappingVersion(1) || endorsement.previous.is_some() {
             return Err(HierarchyError::VersionMismatch {
                 expected: WrappingVersion(1),
                 found: endorsement.version,
@@ -1451,6 +1451,21 @@ mod tests {
             })
         );
         assert_eq!(keyring.versions(), vec![FIRST, SECOND]);
+    }
+
+    #[test]
+    fn a_genesis_endorsement_that_names_a_previous_version_is_refused() {
+        let owner = owner_device();
+        let album = AlbumId("family".into());
+        let epoch = WrappingKey::random(WrappingKind::Album(album.clone()), FIRST).unwrap();
+        let endorsement = EpochEndorsement::sign(&owner, &album, &epoch, Some(FIRST));
+        assert_eq!(
+            AlbumKeyring::create(&owner, epoch, &endorsement),
+            Err(HierarchyError::VersionMismatch {
+                expected: FIRST,
+                found: FIRST,
+            })
+        );
     }
 
     #[test]
