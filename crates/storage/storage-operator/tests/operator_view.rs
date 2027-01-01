@@ -761,6 +761,70 @@ fn work_a_journal_records_survives_a_restart_in_the_report() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[test]
+fn an_aborted_migration_is_not_reported_as_in_flight_forever() {
+    let snapshot = snapshot_with(vec![
+        replica("b1.n", "b1", "north"),
+        replica("b1.s", "b1", "south"),
+    ]);
+    let ledger = ledger_for(&["b1"]);
+    let mut job = MigrationJob::new(
+        "migrate-b1",
+        storage_migration::MigrationPlan {
+            blob: BlobId("b1".into()),
+            source: ReplicaId("b1.n".into()),
+            destination: ResourceId("east".into()),
+            destination_replica: ReplicaId("b1.e".into()),
+            drain_grace_seconds: 120,
+        },
+    );
+    job.phase = MigrationPhase::Aborted;
+    job.abort_reason = Some("destination refused the write".into());
+
+    let path = journal_path("aborted");
+    let mut journal = JobJournal::open(&path).expect("open journal");
+    journal
+        .append(&path, "open-1", JobEvent::Started)
+        .expect("append start");
+    journal
+        .append(
+            &path,
+            "migrate-b1:copy:begin",
+            JobEvent::Checkpoint {
+                name: "migrate-b1:copy".into(),
+                completed: false,
+            },
+        )
+        .expect("append");
+
+    let status = view(&Subsystems {
+        snapshot: &snapshot,
+        ledger: &ledger,
+        scrub: None,
+        migrations: &[job],
+        drains: &[],
+        journal: Some(&journal),
+        admission: None,
+        replication: None,
+    })
+    .expect("view");
+
+    assert!(
+        !status
+            .work
+            .iter()
+            .any(|work| matches!(work, PendingWork::InFlight { .. })),
+        "{:?}",
+        status.work
+    );
+    assert!(
+        status
+            .render()
+            .contains("aborted: destination refused the write")
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
 // --- access control --------------------------------------------------------
 
 fn owed_work() -> ProtectionStatus {
@@ -1067,13 +1131,74 @@ fn a_policy_the_snapshot_cannot_satisfy_is_reported_not_hidden() {
 
     let entry = blob(&status, "b1");
     match &entry.standing {
-        BlobStanding::Unsatisfiable { reasons } => {
+        BlobStanding::Unsatisfiable {
+            verified,
+            deficit,
+            reasons,
+            ..
+        } => {
             assert!(!reasons.is_empty());
-            assert_eq!(reasons[0].text, reasons[0].text, "vetted and readable");
+            assert_eq!(*verified, 1, "the counted copy is still reported");
+            assert!(*deficit > 0, "the shortfall is still reported");
+            assert!(
+                status.render().contains(&format!("short by {deficit}")),
+                "{}",
+                status.render()
+            );
+            assert!(
+                status.gaps.iter().any(|gap| matches!(
+                    gap,
+                    Gap::Unclaimed { blob, deficit: owed } if blob.0 == "b1" && owed == deficit
+                )),
+                "nothing in flight names this deficit: {:?}",
+                status.gaps
+            );
         }
         other => panic!("expected an unsatisfiable standing, got {other:?}"),
     }
     assert!(!status.is_protected());
+}
+
+#[test]
+fn a_stale_replication_plan_onto_an_offline_resource_is_refused() {
+    let planned_against = snapshot_with(vec![replica("b1.n", "b1", "north")]);
+    let stale = plan(
+        &policy(3),
+        &ReplicationLimits {
+            max_concurrent_jobs: 8,
+            max_bytes_per_plan: 1_000,
+        },
+        &[BlobPlacement {
+            blob: BlobId("b1".into()),
+            size_bytes: 10,
+            targets: vec![ResourceId("east".into()), ResourceId("south".into())],
+        }],
+        &planned_against,
+    )
+    .expect("plan");
+
+    let mut snapshot = planned_against.clone();
+    for resource in &mut snapshot.resources {
+        if resource.id.0 == "east" {
+            resource.health = ResourceHealth::Offline;
+        }
+    }
+    let ledger = ledger_for(&["b1"]);
+
+    let refused = view(&Subsystems {
+        snapshot: &snapshot,
+        ledger: &ledger,
+        scrub: None,
+        migrations: &[],
+        drains: &[],
+        journal: None,
+        admission: None,
+        replication: Some(&stale),
+    });
+    assert!(
+        matches!(refused, Err(StatusError::StaleReplication { .. })),
+        "{refused:?}"
+    );
 }
 
 fn journal_path(tag: &str) -> PathBuf {

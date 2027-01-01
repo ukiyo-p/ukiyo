@@ -92,6 +92,26 @@ fn names_key_material(label: &str) -> bool {
         })
 }
 
+/// Escape control characters so one field cannot start a new report line.
+fn escape_controls(raw: &str) -> String {
+    let mut escaped = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            other if other.is_control() => escaped.push(' '),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+/// An identifier as the rendered report may show it.
+fn shown(id: &str) -> String {
+    escape_controls(id)
+}
+
 /// How the report changed a field it was handed.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Redaction {
@@ -131,9 +151,18 @@ pub struct Gate {
     truncated: usize,
     escaped: usize,
     withheld: usize,
+    forbidden_names: Vec<String>,
 }
 
 impl Gate {
+    /// Register a name the report refuses to show, so a reason that quotes it is
+    /// redacted as well as the field that carried it.
+    fn forbid(&mut self, name: &str) {
+        if !name.is_empty() && !self.forbidden_names.iter().any(|known| known == name) {
+            self.forbidden_names.push(name.to_string());
+        }
+    }
+
     /// Vet one caller-supplied field.
     pub fn text(&mut self, raw: &str) -> Disclosure {
         let mut altered = false;
@@ -146,36 +175,28 @@ impl Gate {
             };
         }
 
-        let mut escaped = String::with_capacity(raw.len());
-        for ch in raw.chars() {
-            match ch {
-                '\n' => {
-                    escaped.push_str("\\n");
-                    altered = true;
-                }
-                '\r' => {
-                    escaped.push_str("\\r");
-                    altered = true;
-                }
-                '\t' => {
-                    escaped.push_str("\\t");
-                    altered = true;
-                }
-                other if other.is_control() => {
-                    escaped.push(' ');
-                    altered = true;
-                }
-                other => escaped.push(other),
-            }
-        }
-        if escaped != raw && !altered {
+        let escaped = escape_controls(raw);
+        if escaped != raw {
             altered = true;
         }
         if altered {
             self.escaped += 1;
         }
 
-        let vetted = self.replace_key_runs(&escaped, &mut altered);
+        let mut named = escaped;
+        let mut quoted_forbidden_name = false;
+        for name in &self.forbidden_names {
+            if named.contains(name.as_str()) {
+                named = named.replace(name.as_str(), REDACTED);
+                quoted_forbidden_name = true;
+            }
+        }
+        if quoted_forbidden_name {
+            altered = true;
+            self.redacted += 1;
+        }
+
+        let vetted = self.replace_key_runs(&named, &mut altered);
 
         let chars: Vec<char> = vetted.chars().collect();
         let final_text = if chars.len() > MAX_FIELD_CHARS {
@@ -286,7 +307,23 @@ fn is_key_shaped(token: &str) -> bool {
         }
     }
     let upper: String = chars.iter().collect::<String>().to_ascii_uppercase();
-    upper.starts_with("AKIA") && chars.len() >= 20
+    if upper.starts_with("AGE-SECRET-KEY-") {
+        return true;
+    }
+    if upper.starts_with("AKIA") && chars.len() >= 20 {
+        return true;
+    }
+    token.split(['-', '_']).any(is_hex_digest)
+}
+
+/// A long hex digest, with or without a `0x` prefix, standing alone or as one
+/// delimited part of a longer run such as `dek-<64 hex>`.
+fn is_hex_digest(part: &str) -> bool {
+    let digits = part
+        .strip_prefix("0x")
+        .or_else(|| part.strip_prefix("0X"))
+        .unwrap_or(part);
+    digits.len() >= HEX_MIN_CHARS && digits.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// A failure-domain kind, with operator-supplied custom text vetted.
@@ -375,7 +412,12 @@ pub enum BlobStanding {
     },
     /// The requirement cannot be met with what the archive has, with the
     /// subsystem's vetted reasons.
-    Unsatisfiable { reasons: Vec<Disclosure> },
+    Unsatisfiable {
+        verified: usize,
+        required: usize,
+        deficit: usize,
+        reasons: Vec<Disclosure>,
+    },
     /// The blob has copies but no requirement on record, so nothing is holding it
     /// to a durability target.
     Unpinned,
@@ -543,6 +585,10 @@ pub enum StatusError {
     StaleMigration { job: String, details: &'static str },
     /// A drain plan names a resource absent from the snapshot.
     StaleDrain { resource: ResourceId },
+    /// A replication plan proposes a copy onto a resource the snapshot no longer
+    /// lets count, or for a blob it does not know, so the plan was made against
+    /// a different archive and would hide the gap it claims to close.
+    StaleReplication { blob: BlobId, resource: ResourceId },
 }
 
 /// Everything the view reads. Each field is a subsystem's own output.
@@ -651,7 +697,7 @@ impl ProtectionStatus {
             ));
         }
         for blob in &self.blobs {
-            out.push_str(&format!("blob {}\n", blob.blob.0));
+            out.push_str(&format!("blob {}\n", shown(&blob.blob.0)));
             match &blob.standing {
                 BlobStanding::Meets { verified, required } => out.push_str(&format!(
                     "  meets requirement: {verified}/{required} counted\n",
@@ -669,9 +715,17 @@ impl ProtectionStatus {
                         kinds.join(", ")
                     ));
                 }
-                BlobStanding::Unsatisfiable { reasons } => {
+                BlobStanding::Unsatisfiable {
+                    verified,
+                    required,
+                    deficit,
+                    reasons,
+                } => {
                     let text: Vec<String> = reasons.iter().map(|r| r.text.clone()).collect();
-                    out.push_str(&format!("  unsatisfiable: {}\n", text.join("; ")));
+                    out.push_str(&format!(
+                        "  unsatisfiable, short by {deficit}: {verified}/{required} counted: {}\n",
+                        text.join("; ")
+                    ));
                 }
                 BlobStanding::Unpinned => {
                     out.push_str("  no requirement pinned for this blob\n");
@@ -694,8 +748,8 @@ impl ProtectionStatus {
             for copy in &blob.copies {
                 out.push_str(&format!(
                     "  copy {} on {} {:?} {:?} {:?} {}\n",
-                    copy.replica.0,
-                    copy.resource.0,
+                    shown(&copy.replica.0),
+                    shown(&copy.resource.0),
                     copy.state,
                     copy.integrity,
                     copy.availability,
@@ -726,7 +780,7 @@ impl ProtectionStatus {
         for resource in &self.resources {
             out.push_str(&format!(
                 "resource {} {:?} {:?} eligible={} free={} copies={} damaged={} domains=[{}] capabilities={}\n",
-                resource.resource.0,
+                shown(&resource.resource.0),
                 resource.class,
                 resource.health,
                 resource.eligible_for_durability,
@@ -748,7 +802,7 @@ impl ProtectionStatus {
         for drain in &self.drains {
             out.push_str(&format!(
                 "drain {} {:?} remaining={} planned={} pending={} ready_to_retire={}\n",
-                drain.resource.0,
+                shown(&drain.resource.0),
                 drain.health,
                 drain.copies_remaining,
                 drain.migrations_planned,
@@ -760,10 +814,10 @@ impl ProtectionStatus {
             out.push_str(&format!(
                 "migration {} blob={} phase={:?} destination={}/{} verified={} {}\n",
                 migration.job.text,
-                migration.blob.0,
+                shown(&migration.blob.0),
                 migration.phase,
-                migration.destination.0,
-                migration.destination_replica.0,
+                shown(&migration.destination.0),
+                shown(&migration.destination_replica.0),
                 migration.destination_verified,
                 match (migration.drain_seconds_remaining, migration.phase) {
                     (Some(seconds), _) => format!("drain holds {seconds}s more"),
@@ -798,7 +852,9 @@ impl ProtectionStatus {
                     reason,
                 } => out.push_str(&format!(
                     "copy held back: blob {} onto {} ({})\n",
-                    blob.0, resource.0, reason.text
+                    shown(&blob.0),
+                    shown(&resource.0),
+                    reason.text
                 )),
             }
         }
@@ -806,19 +862,21 @@ impl ProtectionStatus {
             match gap {
                 Gap::Unpinned { blob, copies } => out.push_str(&format!(
                     "gap: blob {} has {copies} copy/copies and no requirement pinned\n",
-                    blob.0
+                    shown(&blob.0)
                 )),
                 Gap::Unrepairable { replica, reason } => out.push_str(&format!(
                     "gap: copy {} cannot be repaired ({})\n",
-                    replica.0, reason.text
+                    shown(&replica.0),
+                    reason.text
                 )),
                 Gap::Unschedulable { blob, reason } => out.push_str(&format!(
                     "gap: blob {} cannot be scheduled ({})\n",
-                    blob.0, reason.text
+                    shown(&blob.0),
+                    reason.text
                 )),
                 Gap::Unclaimed { blob, deficit } => out.push_str(&format!(
                     "gap: blob {} is short {deficit} and no planned work names it\n",
-                    blob.0
+                    shown(&blob.0)
                 )),
             }
         }
@@ -830,14 +888,20 @@ impl ProtectionStatus {
                     resource,
                 } => out.push_str(&format!(
                     "repair: restore {} on {} from {} (blob {}) - {}\n",
-                    target.0, resource.0, source.0, directive.blob.0, directive.because.text
+                    shown(&target.0),
+                    shown(&resource.0),
+                    shown(&source.0),
+                    shown(&directive.blob.0),
+                    directive.because.text
                 )),
                 RepairKind::NewCopy {
                     resource,
                     size_bytes,
                 } => out.push_str(&format!(
                     "repair: new copy of blob {} onto {} ({size_bytes} bytes) - {}\n",
-                    directive.blob.0, resource.0, directive.because.text
+                    shown(&directive.blob.0),
+                    shown(&resource.0),
+                    directive.because.text
                 )),
             }
         }
@@ -926,6 +990,25 @@ pub fn protection_status(
     } = *sources;
 
     let mut gate = Gate::default();
+    for resource in &snapshot.resources {
+        for capability in resource
+            .capabilities
+            .iter()
+            .filter(|name| names_key_material(name))
+        {
+            gate.forbid(capability);
+        }
+        for domain in &resource.domains {
+            if names_key_material(&domain.value) {
+                gate.forbid(&domain.value);
+            }
+            if let FailureDomainKind::Custom(kind) = &domain.kind
+                && names_key_material(kind)
+            {
+                gate.forbid(kind);
+            }
+        }
+    }
 
     let mut blob_ids: BTreeSet<BlobId> = snapshot.replicas.iter().map(|r| r.blob.clone()).collect();
     blob_ids.extend(ledger.blobs().into_iter().cloned());
@@ -1028,6 +1111,25 @@ pub fn protection_status(
         }
     }
 
+    if let Some(plan) = replication_plan {
+        let planned = plan
+            .jobs
+            .iter()
+            .chain(plan.deferred.iter().map(|(job, _)| job));
+        for job in planned {
+            let usable = snapshot
+                .resources
+                .iter()
+                .any(|resource| resource.id == job.resource && resource.eligible_for_durability());
+            if !usable || !blob_ids.contains(&job.blob) {
+                return Err(StatusError::StaleReplication {
+                    blob: job.blob.clone(),
+                    resource: job.resource.clone(),
+                });
+            }
+        }
+    }
+
     let draining: BTreeSet<ResourceId> = snapshot
         .resources
         .iter()
@@ -1091,12 +1193,22 @@ pub fn protection_status(
                             .collect(),
                     },
                     PolicyStatus::Unsatisfiable { reasons } => BlobStanding::Unsatisfiable {
+                        verified: report.verified_replica_count,
+                        required: requirement.minimum_verified_replicas(),
+                        deficit: report.replica_deficit,
                         reasons: reasons.iter().map(|reason| gate.text(reason)).collect(),
                     },
                 },
-                Err(_) => BlobStanding::Unsatisfiable {
-                    reasons: vec![gate.text("the recorded requirement could not be evaluated")],
-                },
+                Err(_) => {
+                    let verified = copies.iter().filter(|copy| copy.counted).count();
+                    let required = requirement.minimum_verified_replicas();
+                    BlobStanding::Unsatisfiable {
+                        verified,
+                        required,
+                        deficit: required.saturating_sub(verified),
+                        reasons: vec![gate.text("the recorded requirement could not be evaluated")],
+                    }
+                }
             },
         };
 
@@ -1217,9 +1329,19 @@ pub fn protection_status(
     let mut work = Vec::new();
     if let Some(journal) = job_journal {
         let state = ExecutionState::from_journal(journal);
+        let finished_jobs: Vec<String> = migration_jobs
+            .iter()
+            .filter(|job| matches!(job.phase, MigrationPhase::Aborted | MigrationPhase::Retired))
+            .map(|job| format!("{}:", job.id))
+            .collect();
         let mut in_flight: Vec<Disclosure> = state
             .in_flight
             .iter()
+            .filter(|operation| {
+                !finished_jobs
+                    .iter()
+                    .any(|prefix| operation.id.starts_with(prefix.as_str()))
+            })
             .map(|operation| gate.text(&operation.id))
             .collect();
         in_flight.sort_by(|a, b| a.text.cmp(&b.text));
@@ -1343,7 +1465,9 @@ pub fn protection_status(
     }
     for blob in &blobs {
         let owed = match &blob.standing {
-            BlobStanding::Short { deficit, .. } => *deficit,
+            BlobStanding::Short { deficit, .. } | BlobStanding::Unsatisfiable { deficit, .. } => {
+                *deficit
+            }
             _ => 0,
         };
         if owed > 0 && !claimed.contains(&blob.blob) {
@@ -1504,6 +1628,31 @@ mod tests {
             "request carried bearer [redacted].[redacted].[redacted]"
         );
         assert_eq!(gate.summary().fields_redacted, 3);
+    }
+
+    #[test]
+    fn delimited_and_prefixed_hex_keys_are_flagged() {
+        let digest = "0123456789abcdef".repeat(4);
+        assert!(is_key_shaped(&format!("dek-{digest}")));
+        assert!(is_key_shaped(&format!("0x{digest}")));
+        assert!(is_key_shaped(
+            "AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ"
+        ));
+        assert!(!is_key_shaped("123e4567-e89b-12d3-a456-426614174000"));
+    }
+
+    #[test]
+    fn a_forbidden_name_quoted_in_a_reason_is_redacted() {
+        let mut gate = Gate::default();
+        gate.forbid("kms-prod-root");
+        let disclosure = gate.text("no resource offers kms-prod-root for blob b1");
+        assert_eq!(disclosure.text, "no resource offers [redacted] for blob b1");
+        assert_eq!(gate.summary().fields_redacted, 1);
+    }
+
+    #[test]
+    fn a_control_character_in_an_identifier_is_escaped_for_rendering() {
+        assert_eq!(super::shown("b1\nrepair: evil"), "b1\\nrepair: evil");
     }
 
     #[test]
