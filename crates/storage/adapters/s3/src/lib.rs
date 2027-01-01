@@ -50,31 +50,34 @@
 //!    acknowledges a write and then denies having it cannot be counted as a
 //!    replica.
 //!
-//! The read-back costs one GET per create. It is what makes the rule hold on an
-//! arbitrary compatible provider rather than only on the ones the archive has
-//! been tested against, so it is kept even though it doubles read traffic on the
-//! write path. What the conformance suite proves is the path, not its refusal:
-//! every create passes through the comparison and a correct store passes it, but
-//! no rule can make a provider answer the verification read with someone else's
-//! bytes, so that refusal is documented rather than tested.
+//! The read-back costs one GET per create. It catches a provider that answers a
+//! create with someone else's bytes, but it does **not** make the rule hold on a
+//! provider that ignores `If-None-Match`: two racing writers can each write and
+//! read back their own bytes and both get `Ok`, and the first payload is lost.
+//! Create-only is therefore a property of the provider, and
+//! [`S3Backend::connect`] checks it: it writes a throwaway key outside the prefix
+//! with `If-None-Match: *` twice and refuses to connect unless the second write
+//! is answered `412`. That shows the provider enforces the header on sequential
+//! writes; it does not show the check is atomic under a race.
 //!
 //! # Durability
 //!
 //! An object store exposes no flush. A `2xx` answer to a `PUT` is the provider's
 //! own commit point, so [`BlobBackend::sync`] confirms that commit by re-reading
 //! the object's metadata and reports [`BackendError::NotFound`] for a blob the
-//! store does not have. `durable_reopen` is `true` on the strength of the
-//! conformance rule `synced_writes_survive_a_reopen` passing against a real
-//! gateway with a freshly constructed client, not on the strength of this
-//! sentence (see `scripts/local-s3.sh`).
+//! store does not have. Whether synced writes survive a reopen is a property of
+//! each provider that cannot be probed at connect time, so
+//! [`S3Config::durable_reopen`] is `false` unless the configuration says
+//! otherwise, and `capabilities` reports exactly that value.
 //!
 //! # Error mapping and credential safety
 //!
 //! Absent blob: [`BackendError::NotFound`]. Name taken:
 //! [`BackendError::AlreadyExists`]. Anything else — a connection refused, a
-//! timeout, a rejected signature, a server-side failure — is
-//! [`BackendError::Unavailable`] naming the operation, the bucket and the HTTP
-//! status, with a trimmed fragment of the provider's message where that is safe.
+//! timeout, a rejected signature, a missing bucket (`NoSuchBucket`), a
+//! server-side failure — is [`BackendError::Unavailable`] naming the operation,
+//! the backend name and bucket, and the HTTP status, with a trimmed fragment of
+//! the provider's message where that is safe.
 //! `401` and `403` carry no message fragment at all: providers quote the access
 //! key id in that response body, and a reason string ends up in operational
 //! records, so credentials never go into one.
@@ -85,7 +88,7 @@
 //!   S3). Multipart upload is not implemented; a payload too large for one
 //!   request fails rather than being split.
 //! - Read-after-write is assumed strong for newly created objects and is
-//!   verified on every create (see *Create-only*). A provider with eventually
+//!   checked on every create (see *Create-only*). A provider with eventually
 //!   consistent overwrites would surface here as `Unavailable` rather than
 //!   silently reorder writes.
 //! - Every create is one `HEAD`, one `PUT` and one `GET`, and `list` walks the
@@ -97,6 +100,8 @@
 
 use std::env::VarError;
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use http::HeaderValue;
 use http::header::IF_NONE_MATCH;
@@ -118,6 +123,8 @@ pub const BUCKET_ENV: &str = "UKIYO_S3_BUCKET";
 pub const REGION_ENV: &str = "UKIYO_S3_REGION";
 /// Key prefix all blobs live under, so several archives may share one bucket.
 pub const PREFIX_ENV: &str = "UKIYO_S3_PREFIX";
+/// Name this backend carries in error messages.
+pub const NAME_ENV: &str = "UKIYO_S3_NAME";
 /// Static credentials identifier.
 pub const ACCESS_KEY_ENV: &str = "UKIYO_S3_ACCESS_KEY_ID";
 /// Static credentials secret. Never leaves this process.
@@ -137,16 +144,56 @@ const MAX_KEY_BYTES: usize = 1024;
 /// Longest provider message quoted into a [`BackendError::Unavailable`] reason.
 const MAX_DETAIL_CHARS: usize = 200;
 
+/// Name reported in errors when [`S3Config::name`] is not set.
+pub const DEFAULT_BACKEND_NAME: &str = "s3";
+
+/// How the bucket is placed in a request address.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AddressingStyle {
+    /// `https://endpoint/bucket/key`. Needs no wildcard DNS, so it is the default.
+    #[default]
+    Path,
+    /// `https://bucket.endpoint/key`, which some providers require.
+    VirtualHosted,
+}
+
 /// Where a backend connects and what it writes to. Read from the environment by
 /// [`S3Config::from_env`]; ADR-0006 keeps credentials out of the repository.
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// `Debug` is written by hand so the credentials never reach a log.
+#[derive(Clone, Eq, PartialEq)]
 pub struct S3Config {
+    /// Names this backend in error messages, because two providers may use the
+    /// same bucket name.
+    pub name: String,
     pub endpoint: String,
     pub bucket: String,
     pub region: String,
     pub prefix: String,
     pub access_key: String,
     pub secret_key: String,
+    pub addressing: AddressingStyle,
+    /// Whether synced writes survive reopening this backend. It is a property of
+    /// the provider that cannot be probed at connect time, so it is `false`
+    /// unless whoever configures the backend has evidence for it.
+    pub durable_reopen: bool,
+}
+
+impl std::fmt::Debug for S3Config {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("S3Config")
+            .field("name", &self.name)
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("prefix", &self.prefix)
+            .field("access_key", &"<redacted>")
+            .field("secret_key", &"<redacted>")
+            .field("addressing", &self.addressing)
+            .field("durable_reopen", &self.durable_reopen)
+            .finish()
+    }
 }
 
 impl S3Config {
@@ -201,7 +248,15 @@ impl S3Config {
             ));
         };
 
+        let name = match get(NAME_ENV) {
+            Some(value) if !value.trim().is_empty() => value.trim().to_owned(),
+            _ => DEFAULT_BACKEND_NAME.to_owned(),
+        };
+
         let config = Self {
+            name,
+            addressing: AddressingStyle::default(),
+            durable_reopen: false,
             endpoint,
             bucket,
             region,
@@ -243,16 +298,27 @@ impl S3Config {
 #[derive(Debug)]
 pub struct S3Backend {
     bucket: Box<Bucket>,
-    bucket_name: String,
+    label: String,
     prefix: String,
+    durable_reopen: bool,
 }
 
 impl S3Backend {
-    /// Build a client for `config`. No request is made, so an unreachable
-    /// endpoint or a rejected credential surfaces as
-    /// [`BackendError::Unavailable`] from the operation that hit it rather than
-    /// from connecting.
+    /// Build a client for `config` and check that the provider enforces
+    /// `If-None-Match: *`: a throwaway key outside the prefix is written twice and
+    /// the second write must be refused with `412`. A provider that accepts it
+    /// cannot back the create-only rule, so connecting fails naming the bucket.
+    ///
+    /// This shows the provider enforces the header on sequential writes. It does
+    /// not show the check is atomic under a race.
     pub fn connect(config: &S3Config) -> Result<Self, BackendError> {
+        let backend = Self::build(config)?;
+        backend.probe_conditional_writes()?;
+        Ok(backend)
+    }
+
+    /// Build a client for `config` without making a request.
+    fn build(config: &S3Config) -> Result<Self, BackendError> {
         config
             .validate()
             .map_err(|reason| BackendError::Unavailable { reason })?;
@@ -270,16 +336,55 @@ impl S3Backend {
             region: config.region.clone(),
             endpoint: config.endpoint.clone(),
         };
-        let bucket = Bucket::new(&config.bucket, region, credentials)
-            .map_err(|error| BackendError::Unavailable {
+        let bucket = Bucket::new(&config.bucket, region, credentials).map_err(|error| {
+            BackendError::Unavailable {
                 reason: format!("cannot configure storage client: {error}"),
-            })?
-            .with_path_style();
+            }
+        })?;
+        let bucket = match config.addressing {
+            AddressingStyle::Path => bucket.with_path_style(),
+            AddressingStyle::VirtualHosted => bucket,
+        };
         Ok(Self {
             bucket,
-            bucket_name: config.bucket.clone(),
+            label: format!("{} (bucket {})", config.name, config.bucket),
             prefix: config.prefix.clone(),
+            durable_reopen: config.durable_reopen,
         })
+    }
+
+    fn probe_conditional_writes(&self) -> Result<(), BackendError> {
+        let key = probe_key();
+        let first = self.put_if_none_match(&key)?;
+        let second = if success(first.0) {
+            self.put_if_none_match(&key)
+        } else {
+            Err(self.refused("probe conditional writes", &key, first.0, &first.1))
+        };
+        // Leave nothing behind, whichever way the probe went.
+        let _ = self.bucket.delete_object(&key);
+        let (status, body) = second?;
+        match status {
+            412 => Ok(()),
+            status if success(status) => Err(BackendError::Unavailable {
+                reason: format!(
+                    "backend {} accepted a second write with `If-None-Match: *`, so it does \
+                     not enforce create-only writes and cannot store blobs",
+                    self.label
+                ),
+            }),
+            status => Err(self.refused("probe conditional writes", &key, status, &body)),
+        }
+    }
+
+    fn put_if_none_match(&self, key: &str) -> Result<(u16, Vec<u8>), BackendError> {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(IF_NONE_MATCH, HeaderValue::from_static("*"));
+        let response = self
+            .bucket
+            .put_object_with_headers(key, b"probe", Some(headers))
+            .map_err(|error| self.unavailable("probe conditional writes", &error))?;
+        Ok((response.status_code(), response.bytes().to_vec()))
     }
 
     /// The key prefix this backend addresses, with its trailing separator.
@@ -293,8 +398,8 @@ impl S3Backend {
         let identifier = blob.0.as_str();
         let refused = |reason: &str| BackendError::Unavailable {
             reason: format!(
-                "blob identifier {identifier:?} cannot be stored in bucket {}: {reason}",
-                self.bucket_name
+                "blob identifier {identifier:?} cannot be stored in backend {}: {reason}",
+                self.label
             ),
         };
         if identifier.is_empty() {
@@ -326,8 +431,8 @@ impl S3Backend {
     fn unavailable(&self, operation: &str, error: &S3Error) -> BackendError {
         BackendError::Unavailable {
             reason: format!(
-                "cannot {operation} in bucket {}: {}",
-                self.bucket_name,
+                "cannot {operation} in backend {}: {}",
+                self.label,
                 detail(&error.to_string())
             ),
         }
@@ -335,24 +440,53 @@ impl S3Backend {
 
     /// A failed provider response, named by status and — except for the two
     /// statuses whose body quotes the caller's credential — by the provider's
-    /// own message.
-    fn refused(&self, operation: &str, blob: &BlobId, status: u16, body: &[u8]) -> BackendError {
+    /// own message. `subject` is the blob identifier or key the request named.
+    fn refused(&self, operation: &str, subject: &str, status: u16, body: &[u8]) -> BackendError {
         let reason = match status {
             401 | 403 => format!(
-                "cannot {operation} in bucket {}: the provider refused the request with HTTP \
+                "cannot {operation} in backend {}: the provider refused the request with HTTP \
                  {status}, which is a credential or bucket-policy failure; its response is not \
                  quoted because providers name the access key in it",
-                self.bucket_name
+                self.label
             ),
             _ => format!(
-                "cannot {operation} in bucket {}: HTTP {status} for blob {}, {}",
-                self.bucket_name,
-                blob.0,
+                "cannot {operation} in backend {}: HTTP {status} for blob {subject}, {}",
+                self.label,
                 detail(&String::from_utf8_lossy(body))
             ),
         };
         BackendError::Unavailable { reason }
     }
+
+    /// A `404` for a blob. `NoSuchBucket` is a missing bucket, not a missing
+    /// blob, so it is `Unavailable`; a store whose bucket is gone has lost every
+    /// copy and must not report that as blobs that were never there.
+    fn missing(&self, operation: &str, blob: &BlobId, body: &[u8]) -> BackendError {
+        if is_no_such_bucket(body) {
+            self.refused(operation, &blob.0, 404, body)
+        } else {
+            BackendError::NotFound { blob: blob.clone() }
+        }
+    }
+}
+
+/// Whether a provider error body carries the `NoSuchBucket` code.
+fn is_no_such_bucket(body: &[u8]) -> bool {
+    String::from_utf8_lossy(body).contains("<Code>NoSuchBucket</Code>")
+}
+
+/// A key for the connect-time probe. It has no `/`, so it can never sit under
+/// `{prefix}/` and `list` never reports it.
+fn probe_key() -> String {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    format!(
+        ".ukiyo-probe-{}-{nanos}-{}",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 fn success(status: u16) -> bool {
@@ -375,7 +509,7 @@ impl BlobBackend for S3Backend {
         } else if success(status) {
             return Err(BackendError::AlreadyExists { blob: blob.clone() });
         } else {
-            return Err(self.refused("store a blob", blob, status, &[]));
+            return Err(self.refused("store a blob", &blob.0, status, &[]));
         }
 
         let mut headers = http::HeaderMap::new();
@@ -390,7 +524,7 @@ impl BlobBackend for S3Backend {
             return Err(BackendError::AlreadyExists { blob: blob.clone() });
         }
         if !success(status) {
-            return Err(self.refused("store a blob", blob, status, response.bytes()));
+            return Err(self.refused("store a blob", &blob.0, status, response.bytes()));
         }
         self.confirm_stored(&key, blob, bytes)
     }
@@ -403,10 +537,10 @@ impl BlobBackend for S3Backend {
             .map_err(|error| self.unavailable("read a blob", &error))?;
         let status = response.status_code();
         if status == 404 {
-            return Err(BackendError::NotFound { blob: blob.clone() });
+            return Err(self.missing("read a blob", blob, response.bytes()));
         }
         if !success(status) {
-            return Err(self.refused("read a blob", blob, status, response.bytes()));
+            return Err(self.refused("read a blob", &blob.0, status, response.bytes()));
         }
         Ok(response.bytes().to_vec())
     }
@@ -427,10 +561,17 @@ impl BlobBackend for S3Backend {
             .head_object(&key)
             .map_err(|error| self.unavailable("confirm a blob is committed", &error))?;
         if status == 404 {
-            return Err(BackendError::NotFound { blob: blob.clone() });
+            // A HEAD answer has no body to tell a missing blob from a missing
+            // bucket, so ask again with a GET, which does.
+            return Err(match self.bucket.get_object(&key) {
+                Ok(response) if response.status_code() == 404 => {
+                    self.missing("confirm a blob is committed", blob, response.bytes())
+                }
+                _ => BackendError::NotFound { blob: blob.clone() },
+            });
         }
         if !success(status) {
-            return Err(self.refused("confirm a blob is committed", blob, status, &[]));
+            return Err(self.refused("confirm a blob is committed", &blob.0, status, &[]));
         }
         Ok(())
     }
@@ -444,12 +585,12 @@ impl BlobBackend for S3Backend {
         let status = response.status_code();
         // An object store answers a delete of an absent key with 204 or 404
         // depending on the provider. Both mean the payload is not there, which is
-        // what a replayed cleanup asked for.
-        if status == 404 {
+        // what a replayed cleanup asked for. A missing bucket is not that.
+        if status == 404 && !is_no_such_bucket(response.bytes()) {
             return Ok(());
         }
         if !success(status) {
-            return Err(self.refused("delete a blob", blob, status, response.bytes()));
+            return Err(self.refused("delete a blob", &blob.0, status, response.bytes()));
         }
         Ok(())
     }
@@ -482,11 +623,8 @@ impl BlobBackend for S3Backend {
     }
 
     fn capabilities(&self) -> BackendCapabilities {
-        // A 2xx PUT is the provider's durability commit point, and the gateway
-        // run of the conformance suite proves a synced payload reads back from a
-        // freshly constructed client. See `scripts/local-s3.sh`.
         BackendCapabilities {
-            durable_reopen: true,
+            durable_reopen: self.durable_reopen,
         }
     }
 }
@@ -503,14 +641,14 @@ impl S3Backend {
         if status == 404 {
             return Err(BackendError::Unavailable {
                 reason: format!(
-                    "bucket {} accepted a payload for blob {} and then answered the \
+                    "backend {} accepted a payload for blob {} and then answered the \
                      verification read with HTTP 404, so the write cannot be counted as a copy",
-                    self.bucket_name, blob.0
+                    self.label, blob.0
                 ),
             });
         }
         if !success(status) {
-            return Err(self.refused("confirm a stored blob", blob, status, response.bytes()));
+            return Err(self.refused("confirm a stored blob", &blob.0, status, response.bytes()));
         }
         if response.bytes().as_ref() != bytes {
             return Err(BackendError::AlreadyExists { blob: blob.clone() });
@@ -567,9 +705,14 @@ fn detail(message: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread::JoinHandle;
+
     use super::{
-        ACCESS_KEY_ENV, BUCKET_ENV, DEFAULT_PREFIX, DEFAULT_REGION, ENDPOINT_ENV, PREFIX_ENV,
-        REGION_ENV, S3Backend, S3Config, SECRET_KEY_ENV, detail, validate_prefix,
+        ACCESS_KEY_ENV, AddressingStyle, BUCKET_ENV, DEFAULT_BACKEND_NAME, DEFAULT_PREFIX,
+        DEFAULT_REGION, ENDPOINT_ENV, PREFIX_ENV, REGION_ENV, S3Backend, S3Config, SECRET_KEY_ENV,
+        detail, is_no_such_bucket, validate_prefix,
     };
     use storage_backend::{BackendError, BlobBackend};
     use storage_model::BlobId;
@@ -578,17 +721,127 @@ mod tests {
     /// that only exercise key mapping and error wording.
     fn config() -> S3Config {
         S3Config {
+            name: "test-provider".to_owned(),
             endpoint: "http://127.0.0.1:1".to_owned(),
             bucket: "ukiyo-test".to_owned(),
             region: DEFAULT_REGION.to_owned(),
             prefix: DEFAULT_PREFIX.to_owned(),
             access_key: "test-access".to_owned(),
             secret_key: "test-secret".to_owned(),
+            addressing: AddressingStyle::Path,
+            durable_reopen: false,
         }
     }
 
     fn backend() -> S3Backend {
-        S3Backend::connect(&config()).unwrap()
+        S3Backend::build(&config()).unwrap()
+    }
+
+    /// Serves one canned response per connection, in order, and returns the
+    /// request lines it saw. Every response closes its connection.
+    fn fake_provider(responses: Vec<&'static str>) -> (String, JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for response in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buffer = [0_u8; 8192];
+                let read = stream.read(&mut buffer).unwrap();
+                let request = String::from_utf8_lossy(&buffer[..read]);
+                seen.push(request.lines().next().unwrap_or_default().to_owned());
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+            seen
+        });
+        (endpoint, handle)
+    }
+
+    const CREATED: &str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const PRECONDITION_FAILED: &str =
+        "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const DELETED: &str = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+
+    #[test]
+    fn a_provider_that_refuses_a_second_conditional_write_connects_and_leaves_nothing() {
+        let (endpoint, server) = fake_provider(vec![CREATED, PRECONDITION_FAILED, DELETED]);
+        let connected = S3Backend::connect(&S3Config {
+            endpoint,
+            ..config()
+        });
+        assert!(connected.is_ok(), "{:?}", connected.err());
+        let seen = server.join().unwrap();
+        assert!(
+            seen[0].starts_with("PUT /ukiyo-test/.ukiyo-probe-"),
+            "{seen:?}"
+        );
+        assert!(
+            seen[1].starts_with("PUT /ukiyo-test/.ukiyo-probe-"),
+            "{seen:?}"
+        );
+        assert!(
+            seen[2].starts_with("DELETE /ukiyo-test/.ukiyo-probe-"),
+            "{seen:?}"
+        );
+    }
+
+    #[test]
+    fn a_provider_that_accepts_a_second_conditional_write_is_refused_naming_the_bucket() {
+        let (endpoint, server) = fake_provider(vec![CREATED, CREATED, DELETED]);
+        let refused = S3Backend::connect(&S3Config {
+            endpoint,
+            ..config()
+        })
+        .unwrap_err();
+        server.join().unwrap();
+        match refused {
+            BackendError::Unavailable { reason } => {
+                assert!(reason.contains("ukiyo-test"), "{reason}");
+                assert!(reason.contains("test-provider"), "{reason}");
+                assert!(reason.contains("If-None-Match"), "{reason}");
+            }
+            other => panic!("expected an unavailable backend, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn debug_output_never_contains_the_credentials() {
+        let printed = format!("{:?}", config());
+        assert!(!printed.contains("test-secret"), "{printed}");
+        assert!(!printed.contains("test-access"), "{printed}");
+        assert!(printed.contains("ukiyo-test"), "{printed}");
+    }
+
+    #[test]
+    fn durability_is_reported_as_configured_and_is_false_by_default() {
+        assert!(!backend().capabilities().durable_reopen);
+        let durable = S3Backend::build(&S3Config {
+            durable_reopen: true,
+            ..config()
+        })
+        .unwrap();
+        assert!(durable.capabilities().durable_reopen);
+    }
+
+    #[test]
+    fn a_missing_bucket_is_told_apart_from_a_missing_blob() {
+        let backend = backend();
+        let blob = BlobId("blob-1".to_owned());
+        let no_bucket = b"<Error><Code>NoSuchBucket</Code></Error>";
+        let no_key = b"<Error><Code>NoSuchKey</Code></Error>";
+        assert!(is_no_such_bucket(no_bucket));
+        assert!(!is_no_such_bucket(no_key));
+        assert!(matches!(
+            backend.missing("read a blob", &blob, no_key),
+            BackendError::NotFound { .. }
+        ));
+        match backend.missing("read a blob", &blob, no_bucket) {
+            BackendError::Unavailable { reason } => {
+                assert!(reason.contains("NoSuchBucket"), "{reason}");
+                assert!(reason.contains("test-provider"), "{reason}");
+            }
+            other => panic!("expected an unavailable backend, got {other:?}"),
+        }
     }
 
     #[test]
@@ -704,6 +957,9 @@ mod tests {
         .unwrap();
         assert_eq!(config.region, DEFAULT_REGION);
         assert_eq!(config.prefix, DEFAULT_PREFIX);
+        assert_eq!(config.name, DEFAULT_BACKEND_NAME);
+        assert_eq!(config.addressing, AddressingStyle::Path);
+        assert!(!config.durable_reopen);
 
         // An endpoint that is not an address and a prefix that could escape are
         // both refused by name, before any client is built.

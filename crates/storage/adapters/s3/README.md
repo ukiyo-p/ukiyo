@@ -40,10 +40,22 @@ repository." Nothing is read from a config file and nothing is committed.
 | `UKIYO_S3_SECRET_ACCESS_KEY` | yes | static credentials secret; never leaves the process |
 | `UKIYO_S3_REGION` | no | signing region, default `us-east-1`. Providers with no regions still need a well-formed one |
 | `UKIYO_S3_PREFIX` | no | key prefix all blobs live under, default `blobs`. Lets several archives share a bucket |
+| `UKIYO_S3_NAME` | no | name this backend carries in error messages, default `s3` |
 
 `S3Config::from_env` reports a missing or empty variable by name and never quotes
-a value. Path-style addressing is used, so the bucket is a path component and
-the endpoint needs no wildcard DNS.
+a value, and it describes one backend. How several backends are configured waits
+on the runtime-configuration decision (#131).
+
+Three properties are fields on `S3Config` rather than variables, and
+`from_env` leaves them at their defaults:
+
+- `addressing`: `Path` by default, so the bucket is a path component and the
+  endpoint needs no wildcard DNS; `VirtualHosted` for providers that require it.
+- `durable_reopen`: `false` by default. It is reported by `capabilities()`.
+- `name`: the backend name used in errors, because two providers may share a
+  bucket name.
+
+`S3Config` implements `Debug` by hand and redacts both credentials.
 
 ## Key layout
 
@@ -76,27 +88,38 @@ so `put` uses three steps:
    not. A verification read answering `404` is `Unavailable`, never success.
 
 The read-back is one extra GET per create — it doubles read traffic on the write
-path and costs one request per create on a metered provider. It is kept because
-it is what makes the rule hold on an arbitrary compatible provider rather than
-only on the ones the archive has tested against.
+path and costs one request per create on a metered provider. It catches a
+provider that answers a create with someone else's bytes. It does **not** make
+the rule hold on a provider that ignores `If-None-Match`: two racing writers can
+each write and read back their own bytes, both get `Ok`, and the first payload is
+lost.
+
+Create-only is therefore a property of the provider, and connecting checks it.
+`S3Backend::connect` writes a throwaway key outside the prefix with
+`If-None-Match: *` twice, requires the second write to be refused with `412`, and
+deletes the key. A provider that accepts the second write is refused with an error
+naming the backend and bucket. This shows the provider enforces the header on
+sequential writes; it does not show the check is atomic under a race.
 
 ## Durability claim
 
 `sync` is honest about what an object store offers: there is no client-side
 flush, and a `2xx` answer to a `PUT` **is** the provider's commit point. `sync`
 confirms that commit by re-reading the object's metadata, and reports `NotFound`
-for a blob the store does not hold.
+for a blob the store does not hold. A bucket that does not exist is
+`Unavailable`, for `get`, `sync` and `delete` alike, never `NotFound` or success.
 
-`capabilities().durable_reopen` is `true` on the strength of the conformance rule
-`synced_writes_survive_a_reopen` passing against a real gateway with a freshly
-constructed client — see *Running the suite* — not on the strength of this
-sentence. `tests/storage-contract/README.md` step 4 is the rule this follows: do
-not set the flag to make a test green.
+`capabilities().durable_reopen` is the `S3Config::durable_reopen` field, `false`
+unless set. It cannot be probed at connect time, and one gateway's conformance run
+is not evidence for another provider. The conformance test sets it to `true` for
+the SeaweedFS gateway it runs against, where `synced_writes_survive_a_reopen` is
+the evidence. `tests/storage-contract/README.md` step 4 is the rule this follows:
+do not set the flag to make a test green.
 
 ## Read-after-write consistency
 
 Strong read-after-write is assumed for newly created objects, and every create
-verifies it in practice by reading the payload straight back (step 3 above). A
+checks it in practice by reading the payload straight back (step 3 above). A
 provider with eventually consistent reads would surface here as `Unavailable`
 rather than as a replica the archive counted and then could not read.
 
@@ -116,8 +139,9 @@ rather than as a replica the archive counted and then could not read.
 ## Error mapping
 
 Absent blob → `NotFound`. Name taken → `AlreadyExists`. Everything else —
-connection refused, timeout, rejected signature, server-side failure — →
-`Unavailable` naming the operation, the bucket and the HTTP status, with a
+connection refused, timeout, rejected signature, missing bucket
+(`NoSuchBucket`), server-side failure — →
+`Unavailable` naming the operation, the backend name and bucket, and the HTTP status, with a
 trimmed fragment of the provider's message where that is safe. `401` and `403`
 carry **no** message fragment: providers quote the access key id in that body, and
 a reason string ends up in operational records, so credentials never enter one.
@@ -137,7 +161,7 @@ scripts/local-s3.sh          # from crates/storage/adapters/s3
 
 It downloads the pinned SeaweedFS release (4.59; MinIO is excluded because its
 official images are no longer publicly downloadable and its community repository
-is archived), verifies the checksum that release publishes, starts its S3 gateway
+is archived), verifies it against a SHA-256 pinned in the script, starts its S3 gateway
 on loopback, points the adapter at a throwaway bucket with generated test-only
 credentials, runs the nine rules, and stops the gateway on the way out. Nothing
 is written outside the download cache, a temporary working directory, and the
@@ -152,8 +176,9 @@ results.
 - The suite proves the verification path, not its refusal: every create reads the
   payload back and compares it, and a correct provider passes that check, but no
   rule can make a provider answer the verification read with someone else's
-  bytes. A provider that ignores `If-None-Match` **and** loses a race is the one
-  case the archive reasons about rather than tests — see *Create-only*.
+  bytes. The connect-time probe checks that a provider refuses a sequential
+  second write; whether it does so atomically under a race is not tested — see
+  *Create-only*.
 - Single-request payloads only (no multipart).
 - One bucket, one prefix, static credentials. No cross-account roles, no
   temporary credentials, no per-blob encryption request (SSE headers are not

@@ -5,7 +5,7 @@
 #   bash crates/storage/adapters/s3/scripts/local-s3.sh   # from the repository root
 #
 # No provider account and no Docker: it downloads the pinned SeaweedFS release,
-# verifies the checksum that release publishes, starts its S3 gateway on
+# verifies it against the SHA-256 pinned in this script, starts its S3 gateway on
 # loopback, creates a throwaway bucket with generated test-only credentials,
 # runs crates/storage/adapters/s3/tests/conformance.rs against it, and stops the
 # service on the way out. Nothing is written outside the cache directory, a
@@ -22,6 +22,11 @@ set -euo pipefail
 
 SEAWEEDEFS_VERSION="${SEAWEEDEFS_VERSION:-4.59}"
 ASSET="linux_amd64.tar.gz"
+PINNED_SHA256_4_59="6d4d63ecde9772b34aea4a23d159179dab050ad5d0163d2718d619c88728d8ab"
+EXPECTED_SHA256="${SEAWEEDFS_SHA256:-}"
+if [ -z "$EXPECTED_SHA256" ] && [ "$SEAWEEDEFS_VERSION" = "4.59" ]; then
+  EXPECTED_SHA256="$PINNED_SHA256_4_59"
+fi
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/ukiyo/seaweedfs/${SEAWEEDEFS_VERSION}"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ukiyo-s3-conformance.XXXXXX")"
 CRATE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -69,15 +74,18 @@ stop_gateway() {
 }
 trap stop_gateway EXIT
 
-# 1. The pinned release, verified against the checksum the release publishes.
+# 1. The pinned release, verified against a digest kept in this script rather than
+# fetched from the release, so a replaced release asset is detected.
 mkdir -p "$CACHE_DIR"
 if [ ! -x "$CACHE_DIR/weed" ]; then
   base="https://github.com/seaweedfs/seaweedfs/releases/download/${SEAWEEDEFS_VERSION}"
   curl -fsSL --retry 3 -o "$CACHE_DIR/$ASSET" "$base/$ASSET"
-  curl -fsSL --retry 3 -o "$CACHE_DIR/$ASSET.md5" "$base/$ASSET.md5"
-  expected="$(tr -d '[:space:]' <"$CACHE_DIR/$ASSET.md5")"
-  printf '%s  %s\n' "$expected" "$CACHE_DIR/$ASSET" | md5sum --check --strict --status - || {
-    echo "seaweedfs ${SEAWEEDEFS_VERSION}: published checksum does not match" >&2
+  if [ -z "$EXPECTED_SHA256" ]; then
+    echo "seaweedfs ${SEAWEEDEFS_VERSION}: no pinned digest; set SEAWEEDFS_SHA256" >&2
+    exit 1
+  fi
+  printf '%s  %s\n' "$EXPECTED_SHA256" "$CACHE_DIR/$ASSET" | sha256sum --check --strict --status - || {
+    echo "seaweedfs ${SEAWEEDEFS_VERSION}: download does not match the pinned SHA-256" >&2
     exit 1
   }
   tar -xzf "$CACHE_DIR/$ASSET" -C "$CACHE_DIR"

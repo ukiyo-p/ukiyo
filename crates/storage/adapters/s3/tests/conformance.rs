@@ -58,6 +58,8 @@ fn run(rule: &str) -> Option<Run> {
     };
     let nonce = RUN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     config.prefix = format!("{}/conformance-{rule}-{nonce}", config.prefix);
+    // The suite itself is the evidence for durable reopen on this gateway.
+    config.durable_reopen = true;
 
     let backend = S3Backend::connect(&config)
         .unwrap_or_else(|error| panic!("s3 conformance: {rule} cannot connect: {error}"));
