@@ -1010,13 +1010,19 @@ impl<S: Sink> Observer<S> {
         trace: &TraceContext,
         report: &GatedScrubReport,
     ) -> Result<(), Refusal> {
-        self.report_scrub(trace, &report.scrub)?;
-        self.report_policy(trace, &report.policy)?;
-        let total_deficit: usize = report
+        let mut first_refusal = None;
+        if let Err(error) = self.report_scrub(trace, &report.scrub) {
+            first_refusal.get_or_insert(error);
+        }
+        if let Err(error) = self.report_policy(trace, &report.policy) {
+            first_refusal.get_or_insert(error);
+        }
+        let blob_deficit: usize = report
             .blob_deficits
             .iter()
             .map(|deficit| deficit.replica_deficit)
             .sum();
+        let total_deficit = blob_deficit.max(report.policy.replica_deficit);
         let mut draft = self
             .event(EventKind::GatedScrubFinished)
             .trace(trace)
@@ -1041,7 +1047,13 @@ impl<S: Sink> Observer<S> {
         if let Some(deficit) = report.blob_deficits.first() {
             draft = draft.blob(&deficit.blob);
         }
-        draft.emit()
+        if let Err(error) = draft.emit() {
+            first_refusal.get_or_insert(error);
+        }
+        match first_refusal {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Report a repair plan, plus one record per copy that cannot be repaired.

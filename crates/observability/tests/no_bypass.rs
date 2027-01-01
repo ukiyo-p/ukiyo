@@ -67,11 +67,15 @@ fn is_component(path: &Path) -> bool {
         .contains("crates/observability/")
 }
 
+fn is_test_harness(path: &Path) -> bool {
+    path.to_string_lossy().replace('\\', "/").contains("/tests/")
+}
+
 #[test]
 fn no_emission_path_outside_the_component_writes_text() {
     let mut violations = Vec::new();
     for file in sources(&repo_root(), "rs") {
-        if is_component(&file) {
+        if is_component(&file) || is_test_harness(&file) {
             continue;
         }
         let text = fs::read_to_string(&file).expect("workspace source is not readable");

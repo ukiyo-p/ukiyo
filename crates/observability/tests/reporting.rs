@@ -656,3 +656,62 @@ fn a_digest_shaped_replica_name_drops_the_record_it_would_have_qualified() {
     assert_eq!(observer.refusals(), 1);
     assert!(observer.into_sink().records().is_empty());
 }
+
+#[test]
+fn a_gated_scrub_reports_the_policy_deficit_when_no_blob_deficit_was_listed() {
+    let mut observer = observer();
+    let gated = GatedScrubReport {
+        scrub: scrub(2, 0, Vec::new(), 0, Vec::new()),
+        withheld: Vec::new(),
+        already_quarantined: Vec::new(),
+        blob_deficits: Vec::new(),
+        policy: report(1, 2, Vec::new(), PolicyStatus::Deficit),
+    };
+    observer.report_gated_scrub(&trace(), &gated).unwrap();
+    let last = observer.sink().records().last().unwrap();
+    assert_eq!(last.event(), EventKind::GatedScrubFinished);
+    assert_eq!(
+        last.reading(Metric::ReplicaDeficit),
+        Some(Reading::Measured(2)),
+        "the gated record read zero while the policy record showed a shortfall"
+    );
+}
+
+#[test]
+fn a_refused_scrub_record_does_not_suppress_the_policy_and_deficit_records() {
+    let digest = "9f2c6b4a71e0d8c5b3a6947e0d1c8b5a";
+    let mut observer = observer();
+    let gated = GatedScrubReport {
+        scrub: ScrubReport {
+            snapshot: empty_snapshot(),
+            healthy: Vec::new(),
+            corrupt: Vec::new(),
+            unreadable: vec![(ReplicaId(digest.into()), "unreadable after unmount".into())],
+            quarantined: Vec::new(),
+            deferred: Vec::new(),
+        },
+        withheld: Vec::new(),
+        already_quarantined: Vec::new(),
+        blob_deficits: Vec::new(),
+        policy: report(1, 2, Vec::new(), PolicyStatus::Deficit),
+    };
+    let error = observer.report_gated_scrub(&trace(), &gated).unwrap_err();
+    assert_eq!(
+        error,
+        Refusal::Identifier {
+            kind: IdKind::Replica,
+            error: IdentifierError::DigestShaped,
+        }
+    );
+    assert_eq!(observer.refusals(), 1);
+    let events: Vec<EventKind> = observer
+        .sink()
+        .records()
+        .iter()
+        .map(|record| record.event())
+        .collect();
+    assert_eq!(
+        events,
+        vec![EventKind::PolicyEvaluated, EventKind::GatedScrubFinished]
+    );
+}
