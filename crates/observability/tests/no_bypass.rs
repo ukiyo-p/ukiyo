@@ -68,7 +68,9 @@ fn is_component(path: &Path) -> bool {
 }
 
 fn is_test_harness(path: &Path) -> bool {
-    path.to_string_lossy().replace('\\', "/").contains("/tests/")
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .contains("/tests/")
 }
 
 #[test]
