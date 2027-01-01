@@ -55,8 +55,8 @@
 //! provider that ignores `If-None-Match`: two racing writers can each write and
 //! read back their own bytes and both get `Ok`, and the first payload is lost.
 //! Create-only is therefore a property of the provider, and
-//! [`S3Backend::connect`] checks it: it writes a throwaway key outside the prefix
-//! with `If-None-Match: *` twice and refuses to connect unless the second write
+//! [`S3Backend::connect`] checks it: it writes a throwaway key under
+//! `{prefix}/.probe/` with `If-None-Match: *` twice and refuses to connect unless the second write
 //! is answered `412`. That shows the provider enforces the header on sequential
 //! writes; it does not show the check is atomic under a race.
 //!
@@ -570,12 +570,16 @@ impl BlobBackend for S3Backend {
         if status == 404 {
             // A HEAD answer has no body to tell a missing blob from a missing
             // bucket, so ask again with a GET, which does.
-            return Err(match self.bucket.get_object(&key) {
-                Ok(response) if response.status_code() == 404 => {
-                    self.missing("confirm a blob is committed", blob, response.bytes())
-                }
-                _ => BackendError::NotFound { blob: blob.clone() },
-            });
+            let operation = "confirm a blob is committed";
+            let response = self
+                .bucket
+                .get_object(&key)
+                .map_err(|error| self.unavailable(operation, &error))?;
+            return match response.status_code() {
+                404 => Err(self.missing(operation, blob, response.bytes())),
+                status if success(status) => Ok(()),
+                status => Err(self.refused(operation, &blob.0, status, response.bytes())),
+            };
         }
         if !success(status) {
             return Err(self.refused("confirm a blob is committed", &blob.0, status, &[]));
@@ -873,6 +877,44 @@ mod tests {
             BackendError::Unavailable { reason } => {
                 assert!(reason.contains("NoSuchBucket"), "{reason}");
                 assert!(reason.contains("test-provider"), "{reason}");
+            }
+            other => panic!("expected an unavailable backend, got {other:?}"),
+        }
+    }
+
+    const HEAD_NOT_FOUND: &str =
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const GET_NO_SUCH_KEY: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 40\r\n\
+        Connection: close\r\n\r\n<Error><Code>NoSuchKey</Code></Error>     ";
+    const GET_SERVER_ERROR: &str =
+        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    fn sync_against(responses: Vec<&'static str>) -> Result<(), BackendError> {
+        let (endpoint, server) = fake_provider(responses);
+        let mut backend = S3Backend::build(&S3Config {
+            endpoint,
+            ..config()
+        })
+        .unwrap();
+        let outcome = backend.sync(&BlobId("blob-1".to_owned()));
+        server.join().unwrap();
+        outcome
+    }
+
+    #[test]
+    fn sync_reports_a_blob_absent_only_when_the_follow_up_get_says_no_such_key() {
+        let outcome = sync_against(vec![HEAD_NOT_FOUND, GET_NO_SUCH_KEY]);
+        assert!(
+            matches!(outcome, Err(BackendError::NotFound { .. })),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn sync_reports_a_server_error_on_the_follow_up_get_as_unavailable() {
+        match sync_against(vec![HEAD_NOT_FOUND, GET_SERVER_ERROR]) {
+            Err(BackendError::Unavailable { reason }) => {
+                assert!(reason.contains("HTTP 500"), "{reason}");
             }
             other => panic!("expected an unavailable backend, got {other:?}"),
         }
