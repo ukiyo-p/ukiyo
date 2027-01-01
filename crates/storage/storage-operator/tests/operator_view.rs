@@ -367,6 +367,82 @@ fn a_migration_in_draining_shows_the_deadline_the_source_must_wait_for() {
 }
 
 #[test]
+fn a_deleted_copy_on_a_drained_resource_does_not_block_retirement() {
+    let mut snapshot = snapshot_with(vec![
+        replica("b1.n", "b1", "north"),
+        replica("b1.s", "b1", "south"),
+    ]);
+    mark_draining(&mut snapshot, &ResourceId("north".into())).expect("mark");
+    let drain = plan_drain(
+        &policy(1),
+        &snapshot,
+        &ResourceId("north".into()),
+        &[ResourceId("east".into())],
+        60,
+    )
+    .expect("drain plan");
+    for copy in &mut snapshot.replicas {
+        if copy.id.0 == "b1.n" {
+            copy.state = ReplicaState::Deleted;
+        }
+    }
+    let ledger = ledger_for(&[] as &[&str]);
+
+    let status = view(&Subsystems {
+        snapshot: &snapshot,
+        ledger: &ledger,
+        scrub: None,
+        migrations: &[],
+        drains: &[drain],
+        journal: None,
+        admission: None,
+        replication: None,
+    })
+    .expect("view");
+
+    let draining: &DrainStatus = &status.drains[0];
+    assert_eq!(draining.copies_remaining, 0);
+    assert!(draining.ready_to_retire);
+}
+
+#[test]
+fn a_draining_migration_with_no_deadline_is_not_reported_as_elapsed() {
+    let snapshot = snapshot_with(vec![
+        replica("b1.n", "b1", "north"),
+        replica("b1.s", "b1", "south"),
+    ]);
+    let ledger = ledger_for(&["b1"]);
+    let mut job = MigrationJob::new(
+        "migrate-b1",
+        storage_migration::MigrationPlan {
+            blob: BlobId("b1".into()),
+            source: ReplicaId("b1.n".into()),
+            destination: ResourceId("east".into()),
+            destination_replica: ReplicaId("b1.e".into()),
+            drain_grace_seconds: 120,
+        },
+    );
+    job.phase = MigrationPhase::Draining;
+    job.retire_not_before_unix = None;
+
+    let status = view(&Subsystems {
+        snapshot: &snapshot,
+        ledger: &ledger,
+        scrub: None,
+        migrations: &[job],
+        drains: &[],
+        journal: None,
+        admission: None,
+        replication: None,
+    })
+    .expect("view");
+
+    assert_eq!(status.migrations[0].drain_seconds_remaining, None);
+    assert!(status.render().contains("drain deadline unknown"));
+    assert!(!status.render().contains("drain holds 0s more"));
+}
+
+#[test]
 fn a_stale_migration_is_refused_rather_than_left_out_of_the_report() {
     let snapshot = snapshot_with(vec![replica("b1.n", "b1", "north")]);
     let ledger = ledger_for(&["b1"]);

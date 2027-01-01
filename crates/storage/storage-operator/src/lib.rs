@@ -765,9 +765,10 @@ impl ProtectionStatus {
                 migration.destination.0,
                 migration.destination_replica.0,
                 migration.destination_verified,
-                match migration.drain_seconds_remaining {
-                    Some(seconds) => format!("drain holds {seconds}s more"),
-                    None => "not draining".into(),
+                match (migration.drain_seconds_remaining, migration.phase) {
+                    (Some(seconds), _) => format!("drain holds {seconds}s more"),
+                    (None, MigrationPhase::Draining) => "drain deadline unknown".into(),
+                    (None, _) => "not draining".into(),
                 }
             ));
             if let Some(reason) = &migration.abort_reason {
@@ -1171,7 +1172,9 @@ pub fn protection_status(
                 let copies_remaining = snapshot
                     .replicas
                     .iter()
-                    .filter(|replica| replica.resource == plan.resource)
+                    .filter(|replica| {
+                        replica.resource == plan.resource && replica.state != ReplicaState::Deleted
+                    })
                     .count();
                 let pending = plan.pending(snapshot).len();
                 DrainStatus {
@@ -1197,11 +1200,10 @@ pub fn protection_status(
                 source: job.plan.source.clone(),
                 destination: job.plan.destination.clone(),
                 destination_replica: job.plan.destination_replica.clone(),
-                drain_seconds_remaining: (job.phase == MigrationPhase::Draining).then(|| {
-                    job.retire_not_before_unix
-                        .unwrap_or(now_unix)
-                        .saturating_sub(now_unix)
-                }),
+                drain_seconds_remaining: job
+                    .retire_not_before_unix
+                    .filter(|_| job.phase == MigrationPhase::Draining)
+                    .map(|deadline| deadline.saturating_sub(now_unix)),
                 drain_grace_seconds: job.plan.drain_grace_seconds,
                 destination_verified: job.destination_verified,
                 phase: job.phase,
