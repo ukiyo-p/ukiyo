@@ -488,6 +488,33 @@ fn restoring_inside_the_window_returns_the_content_whole() {
     assert!(archive.journal("req-1").contains("restore"));
 }
 
+/// Retrying a request whose release was restored must not revive the release: the journal
+/// says it was withdrawn, so a phantom in-memory release would block every later pass.
+#[test]
+fn retrying_a_restored_request_is_refused_and_leaves_no_release() {
+    let archive = Archive::new("retry-restored", &[("holiday", &["holiday.jpg"])]);
+    let mut janitor = archive.open_ledger(RetentionPolicy::new(WINDOW));
+    let first = request("req-1", "holiday", DeletionOrigin::UserRequest);
+    janitor
+        .release(&first, &archive.catalog, &archive.snapshot)
+        .expect("release");
+    janitor
+        .restore(&object("holiday"), T0 + WINDOW - 1)
+        .expect("restore inside the window");
+
+    let retry = janitor
+        .release(&first, &archive.catalog, &archive.snapshot)
+        .expect_err("a closed request cannot be replayed");
+    assert_eq!(
+        refusal(&retry),
+        &Refusal::RequestClosed {
+            request: first.id.clone(),
+            object: object("holiday"),
+        }
+    );
+    assert_eq!(janitor.pending().count(), 0, "no phantom release");
+}
+
 /// Criterion: the window is a deadline, and the refusal names the instant it passed.
 #[test]
 fn a_restore_after_the_window_is_refused_with_the_instant_it_lapsed() {
@@ -814,6 +841,78 @@ fn an_unknown_object_is_refused_rather_than_treated_as_already_deleted() {
     assert_eq!(refusal(&error), &Refusal::UnknownObject(object("typo")));
     assert_eq!(janitor.pending().count(), 0);
     assert!(!archive.ledger().join("ukiyo-janitor-req-1.log").exists());
+}
+
+/// An object pin added after a sharing entry was released still protects the blob they
+/// share: the pin is on what the entry answers for, not on its release state.
+#[test]
+fn a_pin_on_an_entry_that_shares_the_blob_stops_the_other_purge() {
+    let mut archive = Archive::new("pin-sharer", &[("holiday", &["holiday.jpg"])]);
+    let mut janitor = archive.open_ledger(RetentionPolicy::new(WINDOW));
+    janitor
+        .release(
+            &request("req-1", "holiday", DeletionOrigin::UserRequest),
+            &archive.catalog,
+            &archive.snapshot,
+        )
+        .expect("first release");
+    archive.add_entry("reprint", &["holiday.jpg"]);
+    janitor
+        .release(
+            &request_at(
+                "req-2",
+                "reprint",
+                DeletionOrigin::RetentionExpiry,
+                T0 + WINDOW + 1,
+            ),
+            &archive.catalog,
+            &archive.snapshot,
+        )
+        .expect("the first window had lapsed");
+    drop(janitor);
+
+    let mut pinned =
+        archive.open_ledger(RetentionPolicy::new(WINDOW).pinning(Pin::Object(object("reprint"))));
+    let error = pinned
+        .purge(
+            &object("holiday"),
+            &mut archive.backend,
+            &archive.catalog,
+            &mut archive.snapshot,
+            T0 + WINDOW * 3,
+        )
+        .expect_err("reprint is pinned, and it shares this blob");
+    assert_eq!(
+        refusal(&error),
+        &Refusal::RequiredContent {
+            blob: blob("holiday.jpg"),
+            required_by: object("reprint"),
+            protected_until: None,
+            counted_replicas: 2,
+            replica_deficit: 0,
+        }
+    );
+    assert!(archive.is_stored("holiday.jpg"));
+}
+
+/// A request id that itself begins with the ledger prefix still names its own journal.
+#[test]
+fn a_request_id_that_repeats_the_ledger_prefix_reopens_its_ledger() {
+    let mut archive = Archive::new("prefixed-id", &[("holiday", &["holiday.jpg"])]);
+    let mut janitor = archive.open_ledger(RetentionPolicy::new(WINDOW));
+    janitor
+        .release(
+            &request("ukiyo-janitor-req", "holiday", DeletionOrigin::UserRequest),
+            &archive.catalog,
+            &archive.snapshot,
+        )
+        .expect("release");
+    drop(janitor);
+
+    let reopened = archive.open_ledger(RetentionPolicy::new(WINDOW));
+    let pending = reopened.pending().next().expect("replayed release");
+    assert_eq!(pending.request.as_str(), "ukiyo-janitor-req");
+    let _ = &mut archive;
 }
 
 /// Two releases that share one blob resolve in window order rather than deadlocking, and

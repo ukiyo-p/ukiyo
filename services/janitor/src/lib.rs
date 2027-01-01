@@ -343,6 +343,14 @@ pub enum Refusal {
         /// The object that identifier already records.
         known: ObjectId,
     },
+    /// This request already ran to a close (its release was restored), so retrying it
+    /// would record a release the journal has already withdrawn. A new request id is needed.
+    RequestClosed {
+        /// The identifier the request carried.
+        request: RequestId,
+        /// The object it recorded.
+        object: ObjectId,
+    },
     /// The object is already released and waiting out its window.
     AlreadyReleased {
         /// The object named.
@@ -417,6 +425,10 @@ impl fmt::Display for Refusal {
             Self::RequestIdMismatch { request, known } => write!(
                 formatter,
                 "deletion request {request} already records {known}, not another object"
+            ),
+            Self::RequestClosed { request, object } => write!(
+                formatter,
+                "deletion request {request} for {object} already ran to a close; use a new request id"
             ),
             Self::AlreadyReleased {
                 object,
@@ -829,6 +841,13 @@ impl Janitor {
             }
             .into());
         }
+        if self.requests.contains_key(&request.id) {
+            return Err(Refusal::RequestClosed {
+                request: request.id.clone(),
+                object: request.object.clone(),
+            }
+            .into());
+        }
         let entry = catalog
             .iter()
             .find(|candidate| candidate.id == request.object)
@@ -1158,6 +1177,14 @@ impl Janitor {
                     && !self.purged.contains_key(&entry.id)
                     && entry.content_refs().any(|reference| reference == blob)
             }) {
+                if self
+                    .retention
+                    .never_delete
+                    .contains(&Pin::Object(entry.id.clone()))
+                {
+                    protected = Some((entry.id.clone(), None));
+                    break;
+                }
                 match self.protection_deadline(&entry.id) {
                     Some(deadline) if deadline > now_unix => {
                         protected = Some((entry.id.clone(), Some(deadline)));
@@ -1397,8 +1424,9 @@ fn ledger_request(path: &Path) -> Result<RequestId, CleanupError> {
             })
         })?;
     let body = name
-        .trim_start_matches(LEDGER_PREFIX)
-        .trim_end_matches(LEDGER_SUFFIX);
+        .strip_prefix(LEDGER_PREFIX)
+        .and_then(|rest| rest.strip_suffix(LEDGER_SUFFIX))
+        .unwrap_or(name);
     RequestId::new(body).map_err(|error| {
         CleanupError::Ledger(LedgerError::Unreadable {
             path: path.display().to_string(),
