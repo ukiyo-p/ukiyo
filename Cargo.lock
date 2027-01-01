@@ -487,6 +487,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "storage_export"
+version = "0.1.0"
+dependencies = [
+ "storage_model",
+ "storage_policy",
+]
+
+[[package]]
 name = "storage_integrity"
 version = "0.1.0"
 dependencies = [
