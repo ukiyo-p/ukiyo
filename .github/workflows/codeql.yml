@@ -4,7 +4,7 @@ name: CodeQL
 # code out of the analysis.
 on:
   push:
-    branches: [main, claude/codeql-skip-rust-tests]
+    branches: [main]
   pull_request:
     branches: [main]
   schedule:
