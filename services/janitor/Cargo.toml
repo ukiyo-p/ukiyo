@@ -1,0 +1,17 @@
+[package]
+name = "janitor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+archive_core = { path = "../../crates/archive-core" }
+storage_backend = { path = "../../crates/storage/storage-backend" }
+storage_core = { path = "../../crates/storage/storage-core" }
+storage_model = { path = "../../crates/storage/storage-model" }
+storage_policy = { path = "../../crates/storage/storage-policy" }
+storage_scheduler = { path = "../../crates/storage/storage-scheduler" }
+
+[dev-dependencies]
+local_fs = { path = "../../crates/storage/adapters/local-fs" }
+simulated = { path = "../../crates/storage/adapters/simulated" }

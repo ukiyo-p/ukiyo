@@ -13,6 +13,7 @@ members = [
   "crates/storage/adapters/local-fs", "crates/storage/adapters/simulated",
   "services/replication-worker",
   "crates/storage/adapters/s3",
+  "services/janitor",
 ]
 
 [workspace.package]

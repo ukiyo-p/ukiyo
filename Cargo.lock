@@ -598,6 +598,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "janitor"
+version = "0.1.0"
+dependencies = [
+ "archive_core",
+ "local_fs",
+ "simulated",
+ "storage_backend",
+ "storage_core",
+ "storage_model",
+ "storage_policy",
+ "storage_scheduler",
+]
+
+[[package]]
 name = "jobserver"
 version = "0.1.36"
 source = "registry+https://github.com/rust-lang/crates.io-index"
