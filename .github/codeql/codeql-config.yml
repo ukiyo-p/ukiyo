@@ -1,0 +1,3 @@
+# Integration tests live in their own directories, outside `cfg(test)`.
+paths-ignore:
+  - '**/tests/**'
