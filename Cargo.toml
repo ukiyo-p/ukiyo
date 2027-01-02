@@ -10,6 +10,7 @@ members = [
   "crates/storage/storage-requirement",
   "crates/storage/storage-operator",
   "crates/storage/storage-backend", "crates/storage/storage-contract",
+  "crates/storage/storage-export",
   "crates/storage/adapters/local-fs", "crates/storage/adapters/simulated",
   "services/replication-worker",
   "crates/storage/adapters/s3",
