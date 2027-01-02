@@ -313,6 +313,88 @@ fn a_reverse_script_with_another_name_than_its_forward_script_is_refused() {
     let _ = fs::remove_dir_all(&directory);
 }
 
+#[test]
+fn a_replaced_migration_is_refused_by_reverse_and_by_apply() {
+    let Some(database) = TestDatabase::migrated("replaced_migration") else {
+        support::skipped_without_a_database(
+            "a_replaced_migration_is_refused_by_reverse_and_by_apply",
+        );
+        return;
+    };
+    let directory = temporary_migrations_dir("replaced");
+    for suffix in ["up.sql", "down.sql"] {
+        fs::rename(
+            directory.join(format!("0002_object_identity_immutability.{suffix}")),
+            directory.join(format!("0002_something_else.{suffix}")),
+        )
+        .expect("the migration is replaced by one of another name");
+    }
+    let expected = MigrationError::NameMismatch {
+        version: 2,
+        recorded: "object_identity_immutability".to_string(),
+        on_disk: "something_else".to_string(),
+    };
+
+    assert_eq!(
+        migrate::reverse(&database.url, &directory),
+        Err(expected.clone())
+    );
+    assert_eq!(migrate::apply(&database.url, &directory), Err(expected));
+    assert_eq!(
+        migrate::applied(&database.url).expect("the ledger reads back"),
+        vec![1, 2],
+        "the refusals left the schema exactly as it was"
+    );
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn metadata_cannot_be_added_to_an_object_written_earlier() {
+    let Some(database) = TestDatabase::migrated("metadata_set_closed") else {
+        support::skipped_without_a_database(
+            "metadata_cannot_be_added_to_an_object_written_earlier",
+        );
+        return;
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    runtime.block_on(async {
+        let (client, connection) = tokio_postgres::connect(&database.url, tokio_postgres::NoTls)
+            .await
+            .expect("the test database accepts a connection");
+        tokio::spawn(connection);
+        client
+            .batch_execute(
+                "BEGIN; \
+                 INSERT INTO catalog.\"user\" (id) VALUES ('u1:usr:a'); \
+                 INSERT INTO catalog.vault (id, owner_id) VALUES ('u1:vlt:a', 'u1:usr:a'); \
+                 INSERT INTO catalog.album (id, vault_id) VALUES ('u1:alb:a', 'u1:vlt:a'); \
+                 INSERT INTO catalog.object (id, album_id, content_blob) \
+                     VALUES ('u1:obj:a', 'u1:alb:a', 'blob-a'); \
+                 INSERT INTO catalog.object_metadata (object_id, position, blob) \
+                     VALUES ('u1:obj:a', 0, 'meta-0'); \
+                 COMMIT;",
+            )
+            .await
+            .expect("an object and its metadata are written in one transaction");
+
+        let late = client
+            .batch_execute(
+                "INSERT INTO catalog.object_metadata (object_id, position, blob) \
+                 VALUES ('u1:obj:a', 1, 'meta-1')",
+            )
+            .await
+            .expect_err("a later transaction may not extend the metadata set");
+        assert_eq!(
+            late.code(),
+            Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION),
+            "the set is refused by the schema's own rule: {late}"
+        );
+    });
+}
+
 /// A copy of the repository's migrations, for tests that add or remove a file.
 fn temporary_migrations_dir(what: &str) -> PathBuf {
     let nonce = SystemTime::now()

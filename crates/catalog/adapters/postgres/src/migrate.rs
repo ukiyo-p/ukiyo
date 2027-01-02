@@ -24,7 +24,7 @@ const LEDGER_DDL: &str = "CREATE SCHEMA IF NOT EXISTS catalog; \
 const LEDGER_INSERT: &str =
     "INSERT INTO catalog.schema_migrations (version, name, applied_at_unix) VALUES ($1, $2, $3)";
 const LEDGER_DELETE: &str = "DELETE FROM catalog.schema_migrations WHERE version = $1";
-const LEDGER_SELECT: &str = "SELECT version FROM catalog.schema_migrations ORDER BY version";
+const LEDGER_SELECT: &str = "SELECT version, name FROM catalog.schema_migrations ORDER BY version";
 
 /// One migration found on disk.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -97,6 +97,16 @@ pub enum MigrationError {
         /// The version recorded in the ledger.
         version: u32,
     },
+    /// The ledger records a different name for a version than the file on disk
+    /// carries, so the file is not the migration that was applied.
+    NameMismatch {
+        /// The version both claim.
+        version: u32,
+        /// The name the ledger recorded when the migration was applied.
+        recorded: String,
+        /// The name of the migration found on disk.
+        on_disk: String,
+    },
     /// The database refused the migration, which failed the transaction.
     Backend {
         /// What the database said.
@@ -139,6 +149,14 @@ impl fmt::Display for MigrationError {
             Self::MissingFromDisk { version } => write!(
                 formatter,
                 "version {version} is applied but no longer exists under migrations/"
+            ),
+            Self::NameMismatch {
+                version,
+                recorded,
+                on_disk,
+            } => write!(
+                formatter,
+                "version {version} was applied as {recorded} but migrations/ now holds {on_disk}"
             ),
             Self::Backend { reason } => write!(formatter, "catalog migration failed: {reason}"),
         }
@@ -304,6 +322,14 @@ pub fn applied(url: &str) -> Result<Vec<u32>, MigrationError> {
 }
 
 fn applied_of(database: &Connection) -> Result<Vec<u32>, MigrationError> {
+    Ok(ledger_of(database)?
+        .into_iter()
+        .map(|(version, _)| version)
+        .collect())
+}
+
+/// The ledger's rows, ascending by version, each with the name it was applied under.
+fn ledger_of(database: &Connection) -> Result<Vec<(u32, String)>, MigrationError> {
     let backend = |error: tokio_postgres::Error| MigrationError::Backend {
         reason: error.to_string(),
     };
@@ -312,11 +338,35 @@ fn applied_of(database: &Connection) -> Result<Vec<u32>, MigrationError> {
         .map_err(backend)?
         .iter()
         .map(|row| {
-            u32::try_from(row.get::<_, i32>("version")).map_err(|_| MigrationError::Backend {
-                reason: "the ledger holds a negative version".to_string(),
-            })
+            let version = u32::try_from(row.get::<_, i32>("version")).map_err(|_| {
+                MigrationError::Backend {
+                    reason: "the ledger holds a negative version".to_string(),
+                }
+            })?;
+            Ok((version, row.get::<_, String>("name")))
         })
         .collect()
+}
+
+/// Refuses a migration on disk that is not the one the ledger recorded under its
+/// version. A version absent from disk is not judged here: `reverse` reports it.
+fn check_ledger_names(
+    ledger: &[(u32, String)],
+    migrations: &[Migration],
+) -> Result<(), MigrationError> {
+    for (version, recorded) in ledger {
+        let on_disk = migrations
+            .iter()
+            .find(|candidate| candidate.version == *version);
+        if let Some(found) = on_disk.filter(|found| found.name != *recorded) {
+            return Err(MigrationError::NameMismatch {
+                version: *version,
+                recorded: recorded.clone(),
+                on_disk: found.name.clone(),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn read_up(migration: &Migration) -> Result<String, MigrationError> {
@@ -347,7 +397,9 @@ pub fn apply(url: &str, directory: &Path) -> Result<Report, MigrationError> {
         .map_err(|error| MigrationError::Backend {
             reason: error.to_string(),
         })?;
-    let already = applied_of(&database)?;
+    let ledger = ledger_of(&database)?;
+    check_ledger_names(&ledger, &migrations)?;
+    let already: Vec<u32> = ledger.iter().map(|(version, _)| *version).collect();
     let mut report = Report {
         applied: Vec::new(),
         head: already.iter().next_back().copied(),
@@ -401,8 +453,9 @@ pub fn reverse(url: &str, directory: &Path) -> Result<Option<u32>, MigrationErro
     let migrations = discover(directory)?;
     let mut database =
         Connection::open(url).map_err(|reason| MigrationError::Backend { reason })?;
-    let already = applied_of(&database)?;
-    let Some(highest) = already.iter().next_back().copied() else {
+    let ledger = ledger_of(&database)?;
+    check_ledger_names(&ledger, &migrations)?;
+    let Some(highest) = ledger.last().map(|(version, _)| *version) else {
         return Ok(None);
     };
     let migration = migrations
