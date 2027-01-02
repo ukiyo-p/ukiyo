@@ -228,6 +228,31 @@ fn identity_columns_advertise_the_catalog_version_they_were_written_with() {
 }
 
 #[test]
+fn identifier_columns_sort_by_byte_value_on_every_server() {
+    let Some(database) = TestDatabase::migrated("identifier_collation") else {
+        support::skipped_without_a_database("identifier_columns_sort_by_byte_value");
+        return;
+    };
+    let columns = introspect::columns(&database.url).expect("the schema reads back");
+    let identifiers: Vec<_> = columns
+        .iter()
+        .filter(|column| column.name == "id" || column.name.ends_with("_id"))
+        .filter(|column| column.table != "schema_migrations")
+        .collect();
+    assert!(!identifiers.is_empty(), "no identifier columns were found");
+    for column in identifiers {
+        assert_eq!(
+            column.collation.as_deref(),
+            Some("C"),
+            "catalog.{}.{} orders by the database locale, so a keyset cursor could \
+             disagree with the order Rust gives the same identifiers",
+            column.table,
+            column.name
+        );
+    }
+}
+
+#[test]
 fn the_schema_installs_the_object_immutability_guards() {
     let Some(database) = TestDatabase::migrated("triggers") else {
         support::skipped_without_a_database("the_schema_installs_the_object_immutability_guards");
@@ -246,6 +271,46 @@ fn the_schema_installs_the_object_immutability_guards() {
         };
         assert!(guard.enabled, "catalog.{table}'s guard is disabled");
     }
+}
+
+#[test]
+fn two_reverse_scripts_for_one_version_are_refused() {
+    let directory = temporary_migrations_dir("duplicate_down");
+    fs::write(
+        directory.join("0001_catalog_identities_again.down.sql"),
+        "SELECT 1;\n",
+    )
+    .expect("the second reverse script is written");
+    let failure =
+        migrate::discover(&directory).expect_err("a version with two reverse scripts is ambiguous");
+    assert!(
+        matches!(
+            failure,
+            MigrationError::MismatchedReverse { version: 1, .. }
+        ),
+        "the second reverse script is named in the refusal: {failure}"
+    );
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn a_reverse_script_with_another_name_than_its_forward_script_is_refused() {
+    let directory = temporary_migrations_dir("renamed_down");
+    fs::rename(
+        directory.join("0002_object_identity_immutability.down.sql"),
+        directory.join("0002_something_else.down.sql"),
+    )
+    .expect("the reverse script is renamed");
+    let failure = migrate::discover(&directory)
+        .expect_err("a reverse that names a different migration cannot undo this one");
+    assert!(
+        matches!(
+            failure,
+            MigrationError::MismatchedReverse { version: 2, .. }
+        ),
+        "the mismatch is reported by version: {failure}"
+    );
+    let _ = fs::remove_dir_all(&directory);
 }
 
 /// A copy of the repository's migrations, for tests that add or remove a file.

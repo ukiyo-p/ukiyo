@@ -16,11 +16,12 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 
 use archive_core::{
-    Family, FamilyId, Membership, MembershipEvent, MembershipEventId, MembershipId, MembershipRole,
-    User, UserId,
+    Album, AlbumId, Family, FamilyId, Membership, MembershipEvent, MembershipEventId, MembershipId,
+    MembershipRole, ObjectEntry, ObjectId, OwnerContext, User, UserId, Vault, VaultId,
 };
 use catalog_postgres::PostgresCatalog;
 use catalog_store::{CatalogError, CatalogStore};
+use storage_model::BlobId;
 use support::TestDatabase;
 
 /// Rounds of the race. One collision is enough to leave a log that does not
@@ -54,6 +55,76 @@ fn revocation(record: &Membership, tag: &str, actor: &UserId) -> MembershipEvent
     revocable
         .revoke(event(tag), actor, 1_700_000_100)
         .expect("revoking an active member is legal")
+}
+
+#[test]
+fn a_racing_insert_with_other_content_is_reported_as_an_identity_rewrite() {
+    let Some(database) = TestDatabase::migrated("concurrent_object_inserts") else {
+        support::skipped_without_a_database(
+            "a_racing_insert_with_other_content_is_reported_as_an_identity_rewrite",
+        );
+        return;
+    };
+    let owner = user("owner");
+    let vault = VaultId::new("vault").expect("a vault id");
+    let album = AlbumId::new("album").expect("an album id");
+    let mut setup = connect(&database.url);
+    setup
+        .insert_user(&User { id: owner.clone() })
+        .expect("the owner is stored");
+    setup
+        .insert_vault(&Vault {
+            id: vault.clone(),
+            owner,
+        })
+        .expect("the vault is stored");
+    setup
+        .insert_album(&Album {
+            id: album.clone(),
+            owner: OwnerContext::Personal(vault),
+        })
+        .expect("the album is stored");
+
+    for round in 0..ROUNDS {
+        let object = ObjectId::new(&format!("o-{round}")).expect("an object id");
+        let sides = ["a", "b"].map(|side| ObjectEntry {
+            id: object.clone(),
+            album: album.clone(),
+            content: BlobId(format!("blob-{round}-{side}")),
+            authorized_metadata: Vec::new(),
+        });
+        let barrier = Arc::new(Barrier::new(sides.len()));
+        let writers: Vec<_> = sides
+            .into_iter()
+            .map(|entry| {
+                let url = database.url.clone();
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    let mut store = connect(&url);
+                    barrier.wait();
+                    store.insert_object(&entry)
+                })
+            })
+            .collect();
+        let outcomes: Vec<Result<(), CatalogError>> = writers
+            .into_iter()
+            .map(|writer| writer.join().expect("the writer thread finished"))
+            .collect();
+
+        assert_eq!(
+            outcomes.iter().filter(|outcome| outcome.is_ok()).count(),
+            1,
+            "round {round}: exactly one insert of {object} wins, got {outcomes:?}"
+        );
+        assert!(
+            outcomes.iter().any(|outcome| matches!(
+                outcome,
+                Err(CatalogError::IdentityImmutable { id }) if *id == object
+            )),
+            "round {round}: the loser offered other content, so the answer is an \
+             identity rewrite and never AlreadyExists, got {outcomes:?}"
+        );
+    }
 }
 
 #[test]

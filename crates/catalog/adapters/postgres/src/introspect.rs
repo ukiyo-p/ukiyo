@@ -20,6 +20,8 @@ pub struct Column {
     pub data_type: String,
     /// Its ordinal position in the table.
     pub ordinal: i32,
+    /// The collation it declares, `None` when it follows the database default.
+    pub collation: Option<String>,
 }
 
 /// One check constraint of the catalog schema.
@@ -44,7 +46,7 @@ pub struct Trigger {
     pub enabled: bool,
 }
 
-const SELECT_COLUMNS: &str = "SELECT table_name, column_name, data_type, ordinal_position \
+const SELECT_COLUMNS: &str = "SELECT table_name, column_name, data_type, ordinal_position, collation_name \
      FROM information_schema.columns WHERE table_schema = 'catalog' \
      ORDER BY table_name, ordinal_position";
 const SELECT_CHECKS: &str = "SELECT c.relname AS table_name, \
@@ -85,6 +87,7 @@ pub fn columns(url: &str) -> Result<Vec<Column>, String> {
         name: row.get("column_name"),
         data_type: row.get("data_type"),
         ordinal: row.get("ordinal_position"),
+        collation: row.get("collation_name"),
     })
 }
 

@@ -40,7 +40,7 @@ use archive_core::{
 use catalog_store::{CatalogError, CatalogStore};
 use storage_model::BlobId;
 use tokio::runtime::Runtime;
-use tokio_postgres::{Row, error::SqlState, types::ToSql};
+use tokio_postgres::{IsolationLevel, Row, error::SqlState, types::ToSql};
 
 /// One runtime driving one connection.
 struct Connection {
@@ -64,9 +64,18 @@ const INSERT_MEMBERSHIP_EVENT: &str = "INSERT INTO catalog.membership_event \
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)";
 const EVENT_COLUMNS: &str = "id, membership_id, family_id, member_id, actor_id, at_unix, \
      change_kind, role_from, role_to";
-const SELECT_ENTRY: &str = "SELECT id, album_id, content_blob FROM catalog.object WHERE id = $1";
-const SELECT_ENTRY_METADATA: &str =
-    "SELECT blob FROM catalog.object_metadata WHERE object_id = $1 ORDER BY position";
+/// An object and its metadata in one statement, so a read sees the object row and its
+/// metadata rows from the same snapshot: there is no moment between two queries for
+/// a concurrent writer or the janitor to tear them apart.
+const OBJECT_ENTRIES: &str = "SELECT o.id, o.album_id, o.content_blob, \
+     COALESCE(array_agg(m.blob ORDER BY m.position) FILTER (WHERE m.blob IS NOT NULL), \
+              ARRAY[]::text[]) AS metadata \
+     FROM catalog.object o LEFT JOIN catalog.object_metadata m ON m.object_id = o.id";
+
+/// [`OBJECT_ENTRIES`] narrowed by `filter` and ordered by object identity.
+fn entries_query(filter: &str, tail: &str) -> String {
+    format!("{OBJECT_ENTRIES} {filter} GROUP BY o.id ORDER BY o.id {tail}")
+}
 /// Serializes the appends of one membership's log for the rest of the transaction.
 ///
 /// Membership is stored only as its event log, so there is no row to lock. Two
@@ -281,25 +290,35 @@ impl Connection {
 
     /// The stored entry with this identity, its metadata in written order.
     fn entry(&self, object_id: &str) -> Result<Option<ObjectEntry>, CatalogError> {
-        let row = match self.row(SELECT_ENTRY, &[&object_id]) {
-            Ok(Some(row)) => row,
-            Ok(None) => return Ok(None),
-            Err(error) => return Err(refused(error)),
-        };
-        let metadata = match self.rows(SELECT_ENTRY_METADATA, &[&object_id]) {
-            Ok(rows) => rows
-                .iter()
-                .map(|row| BlobId(row.get("blob")))
-                .collect::<Vec<_>>(),
-            Err(error) => return Err(refused(error)),
-        };
-        Ok(Some(ObjectEntry {
-            id: ObjectId::read(row.get("id"))?,
-            album: AlbumId::read(row.get("album_id"))?,
-            content: BlobId(row.get("content_blob")),
-            authorized_metadata: metadata,
-        }))
+        let statement = entries_query("WHERE o.id = $1", "");
+        self.row(&statement, &[&object_id])
+            .map_err(refused)?
+            .as_ref()
+            .map(entry_from_row)
+            .transpose()
     }
+
+    fn entries(
+        &self,
+        statement: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<ObjectEntry>, CatalogError> {
+        self.rows(statement, params)
+            .map_err(refused)?
+            .iter()
+            .map(entry_from_row)
+            .collect()
+    }
+}
+
+fn entry_from_row(row: &Row) -> Result<ObjectEntry, CatalogError> {
+    let metadata: Vec<String> = row.get("metadata");
+    Ok(ObjectEntry {
+        id: ObjectId::read(row.get("id"))?,
+        album: AlbumId::read(row.get("album_id"))?,
+        content: BlobId(row.get("content_blob")),
+        authorized_metadata: metadata.into_iter().map(BlobId).collect(),
+    })
 }
 
 /// The archive catalog stored in PostgreSQL.
@@ -339,6 +358,21 @@ impl PostgresCatalog {
         }
     }
 
+    /// The answer for an insert that lost the race for an identity: the same one the
+    /// read-first path gives, judged against what the winner stored.
+    fn refuse_raced_object(&self, entry: &ObjectEntry) -> Result<(), CatalogError> {
+        let id = entry.id.to_string();
+        match self.connection.entry(&id)? {
+            Some(stored) if stored != *entry => Err(CatalogError::IdentityImmutable {
+                id: entry.id.clone(),
+            }),
+            _ => Err(CatalogError::AlreadyExists {
+                table: "object",
+                id,
+            }),
+        }
+    }
+
     fn events_matching(
         &self,
         column: &str,
@@ -351,16 +385,6 @@ impl PostgresCatalog {
             .iter()
             .map(event_from_row)
             .collect()
-    }
-
-    fn entries_of(&self, rows: Vec<Row>) -> Result<Vec<ObjectEntry>, CatalogError> {
-        let mut entries = Vec::with_capacity(rows.len());
-        for row in rows {
-            let object_id: String = row.get("id");
-            let entry = self.connection.entry(&object_id)?;
-            entries.push(entry.expect("the entry was just listed by its own identity"));
-        }
-        Ok(entries)
     }
 }
 
@@ -446,7 +470,7 @@ impl CatalogStore for PostgresCatalog {
         let runtime = self.connection.runtime.clone();
         let client = &mut self.connection.client;
         let refused_write = reject("object", id.clone(), "album", album.clone());
-        runtime
+        let written = runtime
             .block_on(async move {
                 let transaction = client.transaction().await?;
                 transaction
@@ -463,7 +487,11 @@ impl CatalogStore for PostgresCatalog {
                 }
                 transaction.commit().await
             })
-            .map_err(refused_write)
+            .map_err(refused_write);
+        match written {
+            Err(CatalogError::AlreadyExists { .. }) => self.refuse_raced_object(entry),
+            other => other,
+        }
     }
 
     fn append_membership_events(
@@ -479,7 +507,17 @@ impl CatalogStore for PostgresCatalog {
         let runtime = self.connection.runtime.clone();
         let client = &mut self.connection.client;
         runtime.block_on(async move {
-            let transaction = client.transaction().await.map_err(refused)?;
+            // READ COMMITTED is set here rather than inherited from the server's
+            // default: the stored log is read after the lock is taken, and only
+            // a statement-level snapshot sees what the previous holder of the
+            // lock committed. A REPEATABLE READ default would freeze the
+            // snapshot at the first statement, before the lock.
+            let transaction = client
+                .build_transaction()
+                .isolation_level(IsolationLevel::ReadCommitted)
+                .start()
+                .await
+                .map_err(refused)?;
             // The joined log is validated inside the transaction and behind the
             // lock, so a second appender for the same membership validates
             // against what this one wrote rather than against the snapshot it
@@ -578,14 +616,8 @@ impl CatalogStore for PostgresCatalog {
 
     fn album_objects(&self, album: &AlbumId) -> Result<Vec<ObjectEntry>, CatalogError> {
         let id = album.to_string();
-        let rows = self
-            .connection
-            .rows(
-                "SELECT id FROM catalog.object WHERE album_id = $1 ORDER BY id",
-                &[&id],
-            )
-            .map_err(refused)?;
-        self.entries_of(rows)
+        let statement = entries_query("WHERE o.album_id = $1", "");
+        self.connection.entries(&statement, &[&id])
     }
 
     fn vaults_of(&self, user: &UserId) -> Result<Vec<VaultId>, CatalogError> {
@@ -636,20 +668,16 @@ impl CatalogStore for PostgresCatalog {
         limit: usize,
     ) -> Result<Vec<ObjectEntry>, CatalogError> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let rows = match after {
-            None => self.connection.rows(
-                "SELECT id FROM catalog.object ORDER BY id LIMIT $1",
-                &[&limit],
-            ),
+        match after {
+            None => {
+                let statement = entries_query("", "LIMIT $1");
+                self.connection.entries(&statement, &[&limit])
+            }
             Some(id) => {
                 let cursor = id.to_string();
-                self.connection.rows(
-                    "SELECT id FROM catalog.object WHERE id > $1 ORDER BY id LIMIT $2",
-                    &[&cursor, &limit],
-                )
+                let statement = entries_query("WHERE o.id > $1", "LIMIT $2");
+                self.connection.entries(&statement, &[&cursor, &limit])
             }
         }
-        .map_err(refused)?;
-        self.entries_of(rows)
     }
 }

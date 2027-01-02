@@ -59,6 +59,16 @@ pub enum MigrationError {
         /// The version whose `.down.sql` has no `.up.sql`.
         version: u32,
     },
+    /// A reverse script and the forward script of its version have different names,
+    /// so the reverse would undo something other than what was applied.
+    MismatchedReverse {
+        /// The version both files claim.
+        version: u32,
+        /// The forward script.
+        up: String,
+        /// The reverse script whose name differs.
+        down: String,
+    },
     /// Two forward scripts claim the same version.
     DuplicateVersion {
         /// The version claimed twice.
@@ -107,6 +117,10 @@ impl fmt::Display for MigrationError {
             Self::OrphanedReverse { version } => write!(
                 formatter,
                 "migration {version} has a .down.sql but no .up.sql"
+            ),
+            Self::MismatchedReverse { version, up, down } => write!(
+                formatter,
+                "migration {version}: {down} does not carry the name of {up}"
             ),
             Self::DuplicateVersion {
                 version,
@@ -183,7 +197,9 @@ fn validate_identifier(name: &str) -> Result<(), String> {
 ///
 /// Naming is validated here rather than trusted: a file that is not
 /// `NNNN_name.up.sql`, a reverse script with no forward script, and two forward
-/// scripts sharing a version are all refused before a statement is run.
+/// scripts sharing a version are all refused before a statement is run. So is a
+/// reverse script whose name differs from its forward script's, which also covers
+/// two reverse scripts claiming one version: only one can carry the forward name.
 pub fn discover(directory: &Path) -> Result<Vec<Migration>, MigrationError> {
     let unreadable = |reason: std::io::Error| MigrationError::Unreadable {
         directory: directory.to_path_buf(),
@@ -253,13 +269,20 @@ pub fn discover(directory: &Path) -> Result<Vec<Migration>, MigrationError> {
             });
         }
     }
-    for (version, forward, _, path) in &parsed {
+    for (version, forward, name, path) in &parsed {
         if *forward {
             continue;
         }
         let migration = found
             .get_mut(version)
             .ok_or_else(|| MigrationError::OrphanedReverse { version: *version })?;
+        if migration.name != *name {
+            return Err(MigrationError::MismatchedReverse {
+                version: *version,
+                up: migration.up.display().to_string(),
+                down: path.display().to_string(),
+            });
+        }
         migration.down = Some(path.clone());
     }
     Ok(found.into_values().collect())
