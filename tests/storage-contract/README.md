@@ -76,3 +76,23 @@ cargo test --workspace
 `.github/workflows/cargo-test.yml` runs both commands on every pull request and
 on pushes to `main`, so the suite — including each adapter's
 `tests/conformance.rs` — is required before merge.
+
+### Provider conformance
+
+With no provider configured, the S3 adapter's rules skip and pass in the command
+above. They execute for real in the `s3-conformance` job of the same workflow,
+which runs `crates/storage/adapters/s3/scripts/local-s3.sh`: it starts a pinned,
+checksum-verified SeaweedFS S3 gateway on the runner's loopback, creates a
+throwaway bucket with credentials generated for that run, and runs all nine rules
+against it. A second step fails the job if any rule printed a skip line or fewer
+than nine passed, so a silent skip cannot look green. The endpoint, bucket and
+credentials exist only inside the job; no repository secret is involved.
+
+Reproduce it locally, with no Docker and no provider account:
+
+```sh
+bash crates/storage/adapters/s3/scripts/local-s3.sh
+```
+
+Make the `s3-conformance` job a required status check in the branch protection
+rules so it gates merges.
