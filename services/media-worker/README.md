@@ -1,10 +1,10 @@
 ---
 format: OKF-1
 id: ukiyo-media-worker
-version: 2
+version: 3
 status: proposed
 created: 2026-11-29
-updated: 2026-12-30T22:26:00Z
+updated: 2027-01-01T00:00:00Z
 author: AI-generated (Qwen Code)
 generator: Qwen Code 0.30.2
 human_reviewed: false
@@ -23,6 +23,10 @@ where derivative ciphertext lives and which key wraps it. In short, anything tha
 decoded bytes runs on a client that holds the key, and a derivative is an ordinary
 encrypted blob wrapped under its source object's epoch key.
 
-The ADR is `proposed` until a human approves it, and no media implementation work for
-#20, #73 or #84 starts before that approval. Until then this directory holds no code and
-should not gain any.
+The ADR is `accepted` and human-reviewed (reviewer macmiranda, 2026-12-31), so media
+implementation work for #20, #73 and #84 is no longer gated on its approval. That work
+happens in clients, not here.
+
+This directory holds no code and should not gain any: the placement decision is that
+server-side components never obtain plaintext or key material, and there is no
+server-side media worker.
