@@ -2,6 +2,7 @@ name: Cargo tests
 
 on:
   pull_request:
+  merge_group:
   push:
     branches: [main]
 
@@ -16,4 +17,20 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Run tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
+
+  s3-conformance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the S3 adapter conformance suite against a live gateway
+        shell: bash
+        run: bash crates/storage/adapters/s3/scripts/local-s3.sh --test-threads=4 2>&1 | tee "$RUNNER_TEMP/s3-conformance.log"
+      - name: Require that all nine rules ran and none was skipped
+        run: |
+          if grep -q "skipped - no storage provider configured" "$RUNNER_TEMP/s3-conformance.log"; then
+            echo "a conformance rule was skipped against the live gateway" >&2
+            exit 1
+          fi
+          grep -q "test result: ok. 9 passed; 0 failed; 0 ignored" "$RUNNER_TEMP/s3-conformance.log"
