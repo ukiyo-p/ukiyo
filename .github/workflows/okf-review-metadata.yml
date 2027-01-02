@@ -138,8 +138,10 @@ jobs:
               check=True,
           )
           subprocess.run(["git", "add", "--", *changed], check=True)
+          # [skip ci]: this commit touches docs/, so without it the push below
+          # would start this workflow a second time with nothing to certify.
           subprocess.run(
-              ["git", "commit", "-m", "docs: certify OKF documents after reviewed merge"],
+              ["git", "commit", "-m", "docs: certify OKF documents after reviewed merge [skip ci]"],
               check=True,
           )
           subprocess.run(["git", "push", "origin", "main"], check=True)
