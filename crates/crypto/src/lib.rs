@@ -3,9 +3,12 @@
 //! Every operation delegates to an established, audited implementation, so this
 //! crate contains no custom cryptography. The primitives follow the candidates
 //! named in `docs/architecture/security-architecture.md`: Argon2id, HKDF-SHA256,
-//! XChaCha20-Poly1305, Ed25519, X25519 and SHA-256. Keys are byte arrays rather
-//! than the underlying crates' types so the interface stays stable when an
-//! implementation is replaced.
+//! XChaCha20-Poly1305, Ed25519, X25519 and SHA-256. Device key wrapping uses
+//! HPKE (RFC 9180) in the one ciphersuite [ADR-0008] accepted. Keys are byte
+//! arrays rather than the underlying crates' types so the interface stays stable
+//! when an implementation is replaced.
+//!
+//! [ADR-0008]: https://github.com/ukiyo-p/ukiyo/blob/main/docs/decisions/ADR-0008-hpke-device-key-wrapping.md
 use std::fmt;
 
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -13,6 +16,7 @@ use chacha20poly1305::XChaCha20Poly1305;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload, generic_array::GenericArray};
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
+use hpke::{Deserializable, Serializable};
 use rand_core::{CryptoRng, OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use signature::Signer;
@@ -342,13 +346,194 @@ pub fn x25519_shared_secret(
     Ok(shared.to_bytes())
 }
 
+/// The KEM ADR-0008 selects: `KEM_X25519_HKDF_SHA256` (0x0020).
+type HpkeKem = hpke::kem::X25519HkdfSha256;
+/// The KDF ADR-0008 selects: `KDF_HKDF_SHA256` (0x0001).
+type HpkeKdf = hpke::kdf::HkdfSha256;
+/// The AEAD slot ADR-0008 selects: `AEAD_EXPORT_ONLY` (0xFFFF). HPKE seals
+/// nothing here; the envelope payload stays XChaCha20-Poly1305 under [`seal`]
+/// and [`open`], with its 24-byte nonce and its existing additional data.
+type HpkeAead = hpke::aead::ExportOnlyAead;
+
+/// HPKE's sender context for this ciphersuite: the key schedule's exporter
+/// secret, and nothing that can seal.
+type HpkeSender = hpke::aead::AeadCtxS<HpkeAead, HpkeKdf, HpkeKem>;
+/// HPKE's receiver context for this ciphersuite.
+type HpkeReceiver = hpke::aead::AeadCtxR<HpkeAead, HpkeKdf, HpkeKem>;
+
+/// Reports an HPKE failure with the variant this crate already uses for it.
+///
+/// A failed encapsulation or decapsulation is the same event
+/// [`x25519_shared_secret`] reports: the peer point contributed no entropy.
+fn from_hpke(error: hpke::HpkeError) -> CryptoError {
+    match error {
+        hpke::HpkeError::EncapError | hpke::HpkeError::DecapError => {
+            CryptoError::NonContributoryKeyAgreement
+        }
+        hpke::HpkeError::IncorrectInputLength(..) | hpke::HpkeError::KdfOutputTooLong => {
+            CryptoError::InvalidLength
+        }
+        _ => CryptoError::InvalidKey,
+    }
+}
+
+/// One fresh HPKE ephemeral agreement toward one recipient, for one envelope.
+///
+/// This is the primitive ADR-0008 exists to add. The wrapping key it exports is
+/// `Export(secret, label, 32)` over a key schedule built from an ephemeral
+/// X25519 secret that belongs to nothing but this one envelope, so stealing a
+/// device's long-term agreement key later does not reveal what was wrapped
+/// today. The static-static agreement in [`x25519_shared_secret`] has no such
+/// property; that is the difference, and it costs 32 transmitted bytes.
+///
+/// The contract, and where each part comes from:
+///
+/// - **Randomness only.** [`to_recipient`](Self::to_recipient) is the only way
+///   to build one, and it draws the ephemeral secret from the CSPRNG. There is
+///   no constructor from bytes and no seed parameter, because a caller-chosen
+///   ephemeral is the one input that would undo the forward-secrecy purchase:
+///   a sender who can replay an ephemeral can replay the key it exports.
+/// - **Single use.** The ephemeral secret is created, consumed by `SetupBaseS`
+///   and dropped inside [`to_recipient`](Self::to_recipient); what survives in
+///   this type is the derived exporter secret, never the scalar itself. The
+///   underlying key type is zeroize-on-drop, so the scalar is erased at that
+///   point rather than left in freed memory.
+/// - **One per envelope, never one per grant.** A `KeyGrant` that seals one
+///   secret for several authorized devices builds one of these per envelope,
+///   not one reused across the fan-out. Reuse leaks nothing about the secret,
+///   but the ephemeral public value travels in the clear, so reusing it hands
+///   anyone who reads the catalog a handle that links the whole fan-out to one
+///   operation (ADR-0008 section 2).
+/// - **Base mode only, and that is not an oversight.** Authenticated and PSK
+///   modes are deliberately unreachable. `mode_auth` folds `DH(sk_s, pk_r)`
+///   into the shared secret, so an adversary who later steals the sender's
+///   long-term key can recompute that term from the recorded ephemeral public
+///   value and recover the key - the exact exposure ADR-0008 removes. PSK modes
+///   need a secret shared with the server, which `metadata-exposure.md` does not
+///   trust for confidentiality.
+/// - **No post-quantum hybrid, yet.** ADR-0008 section 4 defers ML-KEM on measured
+///   size and maturity cost, with a named re-entry trigger: before
+///   `PROTOCOL_VERSION` and `CryptoSuite` freeze at 1.0.0, or on any revision of
+///   `docs/threat-model/threat-model.md` that puts a cryptographically relevant
+///   quantum adversary in scope. `CryptoSuite` is the field that would say so.
+///
+/// The recipient side is [`receive_wrapping_key`], which needs only the
+/// recipient's long-term agreement key and the ephemeral public value this type
+/// hands back.
+///
+/// **Not decided here.** ADR-0008 leaves the crate boundary for wrapping policy
+/// to #17: this type adds a key schedule and an export, and changes no envelope
+/// format and no `WrappingKey` constructor.
+pub struct EphemeralAgreement {
+    ephemeral_public: [u8; KEY_LEN],
+    sender: HpkeSender,
+}
+
+impl EphemeralAgreement {
+    /// Runs `SetupBaseS` toward `recipient_public`, binding `context` as HPKE's
+    /// `info`.
+    ///
+    /// `context` is the recipient context ADR-0008 names - wrapping kind,
+    /// identifier, wrapping version - so the exported key is bound to the same
+    /// bytes the envelope's additional authenticated data already names. It is
+    /// not secret. A change to it yields a different key, which is what stops a
+    /// ciphertext produced for one context from opening under another.
+    ///
+    /// A low-order `recipient_public` contributes no entropy to the shared
+    /// secret, so it is reported as
+    /// [`CryptoError::NonContributoryKeyAgreement`] and no agreement exists.
+    pub fn to_recipient(
+        recipient_public: &[u8; KEY_LEN],
+        context: &[u8],
+    ) -> Result<Self, CryptoError> {
+        let recipient = <HpkeKem as hpke::Kem>::PublicKey::from_bytes(recipient_public.as_slice())
+            .map_err(from_hpke)?;
+        let base_mode: hpke::OpModeS<'_, HpkeKem> = hpke::OpModeS::Base;
+        let (encapped, sender) = hpke::setup_sender::<HpkeAead, HpkeKdf, HpkeKem, _>(
+            &base_mode, &recipient, context, &mut OsRng,
+        )
+        .map_err(from_hpke)?;
+
+        let mut ephemeral_public = [0u8; KEY_LEN];
+        <HpkeKem as hpke::Kem>::EncappedKey::write_exact(&encapped, &mut ephemeral_public);
+        Ok(Self {
+            ephemeral_public,
+            sender,
+        })
+    }
+
+    /// The 32-byte ephemeral public value (`enc` in RFC 9180) the envelope
+    /// transmits ahead of the nonce. Public by design; the recipient needs it
+    /// and nobody else learns anything from it.
+    pub fn ephemeral_public(&self) -> &[u8; KEY_LEN] {
+        &self.ephemeral_public
+    }
+
+    /// The 32-byte wrapping key HPKE's `Export` produces for `label`.
+    ///
+    /// `label` separates several exports of one key schedule. ADR-0008 section 2
+    /// gives an agreement exactly one envelope, so one label per agreement is
+    /// the normal case; passing the recipient context here as well as to
+    /// [`to_recipient`](Self::to_recipient) would bind it twice for no gain.
+    ///
+    /// The result is caller-owned bytes, so treat it as key material: this
+    /// crate cannot zero an array it has handed out, which is the same limit
+    /// [`DataEncryptionKey`] records against itself.
+    pub fn export(&self, label: &[u8]) -> Result<[u8; KEY_LEN], CryptoError> {
+        let mut key = [0u8; KEY_LEN];
+        self.sender.export(label, &mut key).map_err(from_hpke)?;
+        Ok(key)
+    }
+}
+
+impl fmt::Debug for EphemeralAgreement {
+    /// Redacted on purpose. The exporter secret inside is key material, and
+    /// `Debug` is what a log line, a panic message and a failed assertion
+    /// print. The ephemeral public value is not secret, but showing it here
+    /// would invite showing the exporter secret alongside it.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("EphemeralAgreement(<redacted>)")
+    }
+}
+
+/// Recomputes the wrapping key [`EphemeralAgreement::export`] produced.
+///
+/// The receiving side needs the recipient's long-term agreement key, the
+/// ephemeral public value the envelope carried, and the same `context` and
+/// `label` the sender used. It never needs, and cannot be given, the sender's
+/// ephemeral secret - that is the property ADR-0008 bought.
+///
+/// A mismatched `context` or `label` is not an error here: HPKE's key schedule
+/// derives a different key from it silently. The envelope's own AEAD tag is what
+/// turns that into a refusal, which is why the context belongs in the
+/// additional authenticated data as well.
+pub fn receive_wrapping_key(
+    recipient_secret: &[u8; KEY_LEN],
+    ephemeral_public: &[u8; KEY_LEN],
+    context: &[u8],
+    label: &[u8],
+) -> Result<[u8; KEY_LEN], CryptoError> {
+    let secret = <HpkeKem as hpke::Kem>::PrivateKey::from_bytes(recipient_secret.as_slice())
+        .map_err(from_hpke)?;
+    let encapped = <HpkeKem as hpke::Kem>::EncappedKey::from_bytes(ephemeral_public.as_slice())
+        .map_err(from_hpke)?;
+    let base_mode: hpke::OpModeR<'_, HpkeKem> = hpke::OpModeR::Base;
+    let receiver: HpkeReceiver =
+        hpke::setup_receiver::<HpkeAead, HpkeKdf, HpkeKem>(&base_mode, &secret, &encapped, context)
+            .map_err(from_hpke)?;
+
+    let mut key = [0u8; KEY_LEN];
+    receiver.export(label, &mut key).map_err(from_hpke)?;
+    Ok(key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        CryptoError, DataEncryptionKey, KEY_LEN, NONCE_LEN, SIGNATURE_LEN, TAG_LEN,
-        derive_key_from_password, derive_subkey, ed25519_verifying_key, generate_ed25519_keypair,
-        generate_nonce, generate_salt, generate_x25519_keypair, open, seal, sha256, sign, verify,
-        x25519_public_key, x25519_shared_secret,
+        CryptoError, DataEncryptionKey, EphemeralAgreement, KEY_LEN, NONCE_LEN, SIGNATURE_LEN,
+        TAG_LEN, derive_key_from_password, derive_subkey, ed25519_verifying_key,
+        generate_ed25519_keypair, generate_nonce, generate_salt, generate_x25519_keypair, open,
+        receive_wrapping_key, seal, sha256, sign, verify, x25519_public_key, x25519_shared_secret,
     };
     use rand_core::{CryptoRng, Error as RandomnessError, RngCore};
     use std::collections::HashSet;
@@ -892,5 +1077,373 @@ mod tests {
             .filter(|line| !line.is_empty())
             .map(str::to_owned)
             .collect()
+    }
+
+    /// RFC 9180 publishes a key schedule for exactly the ciphersuite ADR-0008
+    /// selects: mode_base (0x00), `KEM_X25519_HKDF_SHA256` (0x0020),
+    /// `KDF_HKDF_SHA256` (0x0001), `AEAD_EXPORT_ONLY` (0xFFFF). Pinning the
+    /// export to those values is the only check that the suite identifiers, the
+    /// `info` binding and the `Export` labelling agree with every other HPKE
+    /// implementation #73 and #84 must interoperate with. A wrong suite id, a
+    /// mis-ordered `suite_id`, or exporting from the wrong secret all change
+    /// every one of these three digests.
+    #[test]
+    fn exporting_matches_the_published_rfc_9180_vectors() {
+        let recipient_secret =
+            array::<KEY_LEN>("33d196c830a12f9ac65d6e565a590d80f04ee9b19c83c87f2c170d972a812848");
+        let ephemeral_public =
+            array::<KEY_LEN>("e5e8f9bfff6c2f29791fc351d2c25ce1299aa5eaca78a757c0b4fb4bcd830918");
+        let context = b"Ode on a Grecian Urn";
+
+        // The vector's key pair is self-consistent under this crate's X25519, so
+        // the exports below are read by the same scalar encoding the sender used.
+        assert_eq!(
+            x25519_public_key(&recipient_secret),
+            array::<KEY_LEN>("194141ca6c3c3beb4792cd97ba0ea1faff09d98435012345766ee33aae2d7664")
+        );
+
+        assert_eq!(
+            receive_wrapping_key(&recipient_secret, &ephemeral_public, context, b"").unwrap(),
+            array::<KEY_LEN>("7a36221bd56d50fb51ee65edfd98d06a23c4dc87085aa5866cb7087244bd2a36")
+        );
+        assert_eq!(
+            receive_wrapping_key(&recipient_secret, &ephemeral_public, context, b"\x00").unwrap(),
+            array::<KEY_LEN>("d5535b87099c6c3ce80dc112a2671c6ec8e811a2f284f948cec6dd1708ee33f0")
+        );
+        assert_eq!(
+            receive_wrapping_key(
+                &recipient_secret,
+                &ephemeral_public,
+                context,
+                b"TestContext"
+            )
+            .unwrap(),
+            array::<KEY_LEN>("ffaabc85a776136ca0c378e5d084c9140ab552b78f039d2e8775f26efff4c70e")
+        );
+    }
+
+    #[test]
+    fn an_exported_wrapping_key_is_recomputed_by_the_recipient() {
+        let (secret, public) = generate_x25519_keypair();
+        let context = b"wrap:device-7:v2";
+
+        let agreement = EphemeralAgreement::to_recipient(&public, context).unwrap();
+        let exported = agreement.export(b"dek").unwrap();
+        let received =
+            receive_wrapping_key(&secret, agreement.ephemeral_public(), context, b"dek").unwrap();
+
+        assert_eq!(exported, received);
+        assert_ne!(exported, [0u8; KEY_LEN]);
+    }
+
+    #[test]
+    fn a_different_recipient_context_yields_a_different_wrapping_key() {
+        let (secret, public) = generate_x25519_keypair();
+        let agreement = EphemeralAgreement::to_recipient(&public, b"album-1").unwrap();
+        let enc = *agreement.ephemeral_public();
+        let bound_to_album_1 = agreement.export(b"dek").unwrap();
+
+        assert_eq!(
+            bound_to_album_1,
+            receive_wrapping_key(&secret, &enc, b"album-1", b"dek").unwrap()
+        );
+        assert_ne!(
+            bound_to_album_1,
+            receive_wrapping_key(&secret, &enc, b"album-2", b"dek").unwrap()
+        );
+    }
+
+    #[test]
+    fn a_different_export_label_yields_a_different_wrapping_key() {
+        let (secret, public) = generate_x25519_keypair();
+        let context = b"wrap:device-7:v2";
+        let agreement = EphemeralAgreement::to_recipient(&public, context).unwrap();
+        let enc = *agreement.ephemeral_public();
+
+        let dek = agreement.export(b"dek").unwrap();
+        let mac = agreement.export(b"mac").unwrap();
+
+        assert_ne!(dek, mac);
+        assert_eq!(
+            mac,
+            receive_wrapping_key(&secret, &enc, context, b"mac").unwrap()
+        );
+    }
+
+    /// The point of binding `info` to the recipient context: a key exported for
+    /// one context cannot open what was sealed under another, even though both
+    /// sides hold the same device keys.
+    #[test]
+    fn a_key_exported_for_one_context_does_not_open_a_payload_sealed_under_another() {
+        let (secret, public) = generate_x25519_keypair();
+        let agreement = EphemeralAgreement::to_recipient(&public, b"object-1").unwrap();
+        let enc = *agreement.ephemeral_public();
+        let under_object_1 = agreement.export(b"dek").unwrap();
+        let under_object_2 = receive_wrapping_key(&secret, &enc, b"object-2", b"dek").unwrap();
+
+        let nonce = generate_nonce();
+        let ciphertext = seal(&under_object_1, &nonce, b"the wrapped key", b"object-1").unwrap();
+
+        assert_eq!(
+            open(&under_object_1, &nonce, &ciphertext, b"object-1").unwrap(),
+            b"the wrapped key"
+        );
+        assert_eq!(
+            open(&under_object_2, &nonce, &ciphertext, b"object-1"),
+            Err(CryptoError::AuthenticationFailed)
+        );
+    }
+
+    /// A grant fan-out seals one secret for several devices, and each envelope
+    /// carries its ephemeral public value in the clear. A reused ephemeral leaks
+    /// no key, but it links the whole fan-out to one operation for anyone
+    /// reading the catalog, which is what ADR-0008 section 2 refuses to pay for.
+    #[test]
+    fn two_agreements_toward_one_recipient_use_two_ephemeral_values() {
+        const BATCH: usize = 32;
+        let (_, public) = generate_x25519_keypair();
+        let mut ephemerals = HashSet::new();
+        let mut exported = HashSet::new();
+
+        for _ in 0..BATCH {
+            let agreement = EphemeralAgreement::to_recipient(&public, b"wrap:device-7").unwrap();
+            assert!(
+                ephemerals.insert(*agreement.ephemeral_public()),
+                "the same ephemeral was drawn twice"
+            );
+            assert!(exported.insert(agreement.export(b"dek").unwrap()));
+        }
+
+        assert_eq!(ephemerals.len(), BATCH);
+        assert_eq!(exported.len(), BATCH);
+    }
+
+    #[test]
+    fn a_tampered_ephemeral_public_value_yields_no_matching_key() {
+        let (secret, public) = generate_x25519_keypair();
+        let agreement = EphemeralAgreement::to_recipient(&public, b"wrap:device-7").unwrap();
+        let expected = agreement.export(b"dek").unwrap();
+        let mut tampered = *agreement.ephemeral_public();
+        tampered[0] ^= 0x01;
+
+        match receive_wrapping_key(&secret, &tampered, b"wrap:device-7", b"dek") {
+            Ok(key) => assert_ne!(key, expected, "a mangled enc reopened the envelope"),
+            Err(error) => assert_eq!(error, CryptoError::NonContributoryKeyAgreement),
+        }
+    }
+
+    #[test]
+    fn a_low_order_recipient_key_produces_no_agreement() {
+        let error = EphemeralAgreement::to_recipient(&[0u8; KEY_LEN], b"wrap:device-7")
+            .expect_err("a low-order recipient key must not yield an agreement");
+
+        assert_eq!(error, CryptoError::NonContributoryKeyAgreement);
+    }
+
+    #[test]
+    fn debugging_an_agreement_does_not_disclose_its_key_material() {
+        let (_, public) = generate_x25519_keypair();
+        let agreement = EphemeralAgreement::to_recipient(&public, b"wrap:device-7").unwrap();
+        let rendered = format!("{agreement:?}");
+
+        assert_eq!(rendered, "EphemeralAgreement(<redacted>)");
+        assert!(
+            !rendered.contains(&hex_of(&agreement.export(b"dek").unwrap())),
+            "the debug rendering discloses an exported key: {rendered}"
+        );
+    }
+
+    /// The HPKE surface, from its first ciphersuite alias to the test module.
+    fn hpke_surface(source: &str) -> &str {
+        let start = source.find("type HpkeKem").expect("the HPKE section");
+        let end = source.find("#[cfg(test)]").expect("a test module");
+        &source[start..end]
+    }
+
+    /// Every way the HPKE surface departs from ADR-0008: one construction path
+    /// with no byte input, no clone and no comparison, and base mode over the one
+    /// accepted ciphersuite. Rust cannot assert the absence of an API at run
+    /// time, so the decision is pinned at the source instead - adding a seed
+    /// parameter, a `From` impl, or an authenticated entry point is a security
+    /// change for a human, not API growth that lands unnoticed.
+    #[test]
+    fn the_agreement_interface_offers_no_way_to_supply_its_ephemeral_bytes() {
+        let violations = hpke_interface_violations(hpke_surface(include_str!("lib.rs")));
+
+        assert!(violations.is_empty(), "{violations:#?}");
+    }
+
+    /// The scan has to catch each way of reopening the hole, or a green run
+    /// proves nothing.
+    #[test]
+    fn the_agreement_scan_catches_each_way_of_reopening_the_hole() {
+        let allowed = "type HpkeKem = hpke::kem::X25519HkdfSha256;\n\
+            type HpkeKdf = hpke::kdf::HkdfSha256;\n\
+            type HpkeAead = hpke::aead::ExportOnlyAead;\n\
+            pub struct EphemeralAgreement {\n    ephemeral_public: [u8; KEY_LEN],\n}\n\
+            impl EphemeralAgreement {\n    pub fn to_recipient(\n        recipient_public: &[u8; KEY_LEN],\n    ) -> Result<Self, CryptoError> {\n        let base_mode: hpke::OpModeS<'_, HpkeKem> = hpke::OpModeS::Base;\n    }\n    pub fn ephemeral_public(&self) -> &[u8; KEY_LEN] {\n    }\n    pub fn export(&self, label: &[u8]) -> Result<[u8; KEY_LEN], CryptoError> {\n    }\n}\n\
+            impl fmt::Debug for EphemeralAgreement {}\n\
+            pub fn receive_wrapping_key(\n    recipient_secret: &[u8; KEY_LEN],\n) -> Result<[u8; KEY_LEN], CryptoError> {\n    let base_mode: hpke::OpModeR<'_, HpkeKem> = hpke::OpModeR::Base;\n}\n";
+        assert_eq!(hpke_interface_violations(allowed), Vec::<String>::new());
+
+        let struct_header = "pub struct EphemeralAgreement {";
+        let inherent_impl = "impl EphemeralAgreement {";
+        let base_mode = "hpke::OpModeS::Base";
+        let hostile = [
+            format!("{allowed}impl From<[u8; KEY_LEN]> for EphemeralAgreement {{}}\n"),
+            format!("{allowed}impl Clone for EphemeralAgreement {{}}\n"),
+            format!("{allowed}impl PartialEq for EphemeralAgreement {{}}\n"),
+            format!(
+                "{allowed}pub fn agreement_from_seed(seed: &[u8]) -> EphemeralAgreement {{}}\n"
+            ),
+            format!(
+                "{allowed}{inherent_impl}\n    pub fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {{\n    }}\n}}\n"
+            ),
+            allowed.replace(struct_header, &format!("#[derive(Clone)]\n{struct_header}")),
+            allowed.replace("    ephemeral_public:", "    pub ephemeral_public:"),
+            allowed.replace(base_mode, "hpke::OpModeS::Auth((sk, pk))"),
+            allowed.replace(base_mode, "hpke::OpModeS::Psk(bundle)"),
+            allowed.replace("X25519HkdfSha256", "X25519HkdfSha512"),
+            allowed.replace("ExportOnlyAead", "ChaCha20Poly1305"),
+        ];
+        for source in hostile {
+            assert!(
+                !hpke_interface_violations(&source).is_empty(),
+                "the scan missed:\n{source}"
+            );
+        }
+    }
+
+    /// The ways `hpke_surface` reads a compliant section, so the scan below has
+    /// something to compare against.
+    const AGREEMENT_METHODS: [&str; 3] = [
+        "pub fn ephemeral_public(&self) -> &[u8; KEY_LEN] {",
+        "pub fn export(&self, label: &[u8]) -> Result<[u8; KEY_LEN], CryptoError> {",
+        "pub fn to_recipient(",
+    ];
+
+    fn hpke_interface_violations(section: &str) -> Vec<String> {
+        const NAME: &str = "EphemeralAgreement";
+        // Doc comments carry ADR-0008's reasons for rejecting the other modes, so
+        // the scan reads code, not prose.
+        let code: String = section
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut violations = Vec::new();
+
+        for rejected in [
+            "Auth",
+            "Psk",
+            "psk",
+            "Aes128",
+            "Aes256",
+            "ChaCha20Poly1305",
+            "HkdfSha384",
+            "HkdfSha512",
+            "NistP",
+            "X448",
+        ] {
+            if code.contains(rejected) {
+                violations.push(format!(
+                    "the surface reaches a rejected mode or suite: {rejected}"
+                ));
+            }
+        }
+        for accepted in [
+            "X25519HkdfSha256",
+            "HkdfSha256",
+            "ExportOnlyAead",
+            "OpModeS::Base",
+            "OpModeR::Base",
+        ] {
+            if !code.contains(accepted) {
+                violations.push(format!("the surface no longer pins {accepted}"));
+            }
+        }
+
+        // Every `impl` header naming the type, across lines up to its brace.
+        let mut impls = Vec::new();
+        for (position, _) in code.match_indices("impl ") {
+            let at_line_start = code[..position]
+                .rsplit('\n')
+                .next()
+                .is_some_and(|prefix| prefix.trim().is_empty());
+            if !at_line_start {
+                continue;
+            }
+            let after = &code[position + 5..];
+            let Some(brace) = after.find('{') else {
+                continue;
+            };
+            let header = after[..brace]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if header
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|word| word == NAME)
+            {
+                impls.push(header);
+            }
+        }
+        impls.sort();
+        if impls
+            != [
+                NAME.to_owned(),
+                "fmt::Debug for EphemeralAgreement".to_owned(),
+            ]
+        {
+            violations.push(format!("unexpected impl blocks: {impls:?}"));
+        }
+
+        let header = format!("impl {NAME} {{");
+        let Some(at) = code.find(&header) else {
+            violations.push("no inherent impl for the agreement type".into());
+            return violations;
+        };
+        let mut methods: Vec<String> = block_body(&code[at + header.len()..])
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("pub fn "))
+            .map(str::to_owned)
+            .collect();
+        methods.sort();
+        if methods != AGREEMENT_METHODS {
+            violations.push(format!("unexpected public methods: {methods:?}"));
+        }
+
+        // A module-level `pub fn` in this section is a second way in.
+        let free: Vec<&str> = code
+            .lines()
+            .filter(|line| line.starts_with("pub fn "))
+            .map(|line| line.trim_start_matches("pub fn ").trim_end())
+            .collect();
+        if free != ["receive_wrapping_key("] {
+            violations.push(format!("unexpected public functions: {free:?}"));
+        }
+
+        let attributes: Vec<&str> = match code.find(&format!("pub struct {NAME} {{")) {
+            Some(start) => code[..start]
+                .lines()
+                .rev()
+                .take_while(|line| line.trim_start().starts_with("#["))
+                .collect(),
+            None => {
+                violations.push("no agreement struct".into());
+                Vec::new()
+            }
+        };
+        if attributes.iter().any(|line| line.contains("derive")) {
+            violations.push(format!("derive on the agreement type: {attributes:?}"));
+        }
+        if struct_fields(&code, NAME)
+            .iter()
+            .any(|field| field.starts_with("pub "))
+        {
+            violations.push("a public field lets a caller supply the ephemeral".into());
+        }
+        violations
     }
 }
