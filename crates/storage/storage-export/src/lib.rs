@@ -573,12 +573,20 @@ impl ExportDocument {
                 });
             }
 
+            let recorded_size = self
+                .copies
+                .values()
+                .find(|copy| &copy.blob == blob)
+                .map(|copy| copy.size_bytes);
             let payload_matches: Vec<Replica> = surviving
                 .into_iter()
                 .filter(|candidate| {
-                    self.copies
+                    let expected = self
+                        .copies
                         .get(&candidate.id)
-                        .is_none_or(|recorded| recorded.size_bytes == candidate.size_bytes)
+                        .map(|recorded| recorded.size_bytes)
+                        .or(recorded_size);
+                    expected.is_none_or(|size| size == candidate.size_bytes)
                 })
                 .collect();
             let evaluation = evaluate(
@@ -1375,6 +1383,36 @@ mod tests {
 
         assert_eq!(report.blobs.first().unwrap().evaluation.replica_deficit, 2);
         assert_eq!(report.short_blobs(), vec![BlobId("blob-a".into())]);
+    }
+
+    #[test]
+    fn re_inventoried_copies_with_new_ids_and_the_wrong_size_are_reported_short() {
+        let snapshot = archive().0;
+        let document = exported();
+        let mut survivors = snapshot.clone();
+        for replica in &mut survivors.replicas {
+            replica.id = ReplicaId(format!("new-{}", replica.id.0));
+            replica.size_bytes = 1;
+        }
+
+        let report = document.verify_against(&survivors).unwrap();
+
+        assert_eq!(report.blobs.first().unwrap().evaluation.replica_deficit, 2);
+        assert_eq!(report.short_blobs(), vec![BlobId("blob-a".into())]);
+    }
+
+    #[test]
+    fn re_inventoried_copies_with_new_ids_and_the_right_size_are_counted() {
+        let snapshot = archive().0;
+        let document = exported();
+        let mut survivors = snapshot.clone();
+        for replica in &mut survivors.replicas {
+            replica.id = ReplicaId(format!("new-{}", replica.id.0));
+        }
+
+        let report = document.verify_against(&survivors).unwrap();
+
+        assert_eq!(report.blobs.first().unwrap().evaluation.replica_deficit, 0);
     }
 
     #[test]
