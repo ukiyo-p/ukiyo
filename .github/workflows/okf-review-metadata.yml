@@ -1,7 +1,10 @@
 name: Certify OKF documents after merge
 
+# pull_request_target, so the run's ref is the default branch: the reviewer app's
+# workload federation policy for this file trusts main only. It is safe here
+# because nothing from the pull request is checked out or executed.
 on:
-  pull_request:
+  pull_request_target:
     types: [closed]
     paths:
       - 'docs/**/*.md'
@@ -15,14 +18,15 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      id-token: write  # request the app token through workload federation
     steps:
-      - name: Create Ukiyo Bot installation token
+      - name: Create reviewer app installation token
         id: app-token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
-          app-id: ${{ secrets.UKIYO_BOT_APP_ID }}
-          private-key: ${{ secrets.UKIYO_BOT_PRIVATE_KEY }}
-          repositories: ukiyo
+          client-id: ${{ secrets.GH_REVIEWER_CLIENT_ID }}
+          permission-contents: write
+          permission-pull-requests: read
       - uses: actions/checkout@v4
         with:
           ref: main
@@ -127,9 +131,9 @@ jobs:
               print("No current OKF documents to certify.")
               raise SystemExit(0)
 
-          subprocess.run(["git", "config", "user.name", "ukiyo-bot"], check=True)
+          subprocess.run(["git", "config", "user.name", "ukiyo-reviewer[bot]"], check=True)
           subprocess.run(
-              ["git", "config", "user.email", "ukiyo-bot[bot]@users.noreply.github.com"],
+              ["git", "config", "user.email", "ukiyo-reviewer[bot]@users.noreply.github.com"],
               check=True,
           )
           subprocess.run(["git", "add", "--", *changed], check=True)
