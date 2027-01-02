@@ -28,6 +28,11 @@ const FORBIDDEN: &[&str] = &[
 /// Crates.io packages that would give a service its own log line format.
 const FORBIDDEN_DEPENDENCIES: &[&str] = &["tracing", "log", "slog", "env_logger", "fern", "log4rs"];
 
+/// Command-line tools an operator runs by hand or from CI. Their output is the
+/// reply to that command, not service telemetry. Listed file by file, so a new
+/// tool has to be added here on purpose.
+const OPERATOR_TOOLS: &[&str] = &["crates/catalog/adapters/postgres/src/bin/catalog_migrate.rs"];
+
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -67,6 +72,11 @@ fn is_component(path: &Path) -> bool {
         .contains("crates/observability/")
 }
 
+fn is_operator_tool(path: &Path) -> bool {
+    let path = path.to_string_lossy().replace('\\', "/");
+    OPERATOR_TOOLS.iter().any(|tool| path.ends_with(tool))
+}
+
 fn is_test_harness(path: &Path) -> bool {
     path.to_string_lossy()
         .replace('\\', "/")
@@ -77,7 +87,7 @@ fn is_test_harness(path: &Path) -> bool {
 fn no_emission_path_outside_the_component_writes_text() {
     let mut violations = Vec::new();
     for file in sources(&repo_root(), "rs") {
-        if is_component(&file) || is_test_harness(&file) {
+        if is_component(&file) || is_test_harness(&file) || is_operator_tool(&file) {
             continue;
         }
         let text = fs::read_to_string(&file).expect("workspace source is not readable");
