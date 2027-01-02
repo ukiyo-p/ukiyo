@@ -1,8 +1,10 @@
 name: Certify OKF documents after merge
 
+# Runs on the push to main that a merge produces, so the run's ref is main, which
+# the signer app's workload federation policy for this file trusts.
 on:
-  pull_request:
-    types: [closed]
+  push:
+    branches: [main]
     paths:
       - 'docs/**/*.md'
 
@@ -11,18 +13,18 @@ permissions:
 
 jobs:
   certify:
-    if: github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      id-token: write  # request the app token through workload federation
     steps:
-      - name: Create Ukiyo Bot installation token
+      - name: Create signer app installation token
         id: app-token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
-          app-id: ${{ secrets.UKIYO_BOT_APP_ID }}
-          private-key: ${{ secrets.UKIYO_BOT_PRIVATE_KEY }}
-          repositories: ukiyo
+          client-id: ${{ secrets.GH_SIGNER_CLIENT_ID }}
+          permission-contents: write
+          permission-pull-requests: read
       - uses: actions/checkout@v4
         with:
           ref: main
@@ -32,20 +34,15 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           GH_REPOSITORY: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          MERGED_AT: ${{ github.event.pull_request.merged_at }}
+          PUSHED_SHAS: ${{ toJSON(github.event.commits.*.id) }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
         run: |
           python3 - <<'PY'
           import json, os, re, subprocess, urllib.request
           from datetime import datetime
 
           repository = os.environ["GH_REPOSITORY"]
-          pr_number = os.environ["PR_NUMBER"]
           token = os.environ["GH_TOKEN"]
-          review_date = datetime.fromisoformat(
-              os.environ["MERGED_AT"].replace("Z", "+00:00")
-          ).date().isoformat()
-
           def github_get(url):
               request = urllib.request.Request(
                   url,
@@ -58,28 +55,36 @@ jobs:
               with urllib.request.urlopen(request) as response:
                   return json.load(response)
 
+          # A pushed commit counts only when it is a pull request's merge result.
+          # A direct push, this workflow's own included, has no such PR.
+          merged = {}
+          for sha in json.loads(os.environ["PUSHED_SHAS"]):
+              for pull in github_get(f"https://api.github.com/repos/{repository}/commits/{sha}/pulls"):
+                  if (pull["merged_at"] and pull["merge_commit_sha"] == sha
+                          and pull["base"]["ref"] == "main"):
+                      merged[pull["number"]] = pull["merged_at"]
+
           # The PR's files endpoint is authoritative and does not require its
           # source-branch commit objects to remain available in the checkout.
-          files = []
-          page = 1
-          while True:
-              result = github_get(
-                  f"https://api.github.com/repos/{repository}/pulls/{pr_number}/files"
-                  f"?per_page=100&page={page}"
-              )
-              files.extend(result)
-              if len(result) < 100:
-                  break
-              page += 1
-
-          paths = [
-              item["filename"]
-              for item in files
-              if item["status"] != "removed"
-              and item["filename"].startswith("docs/")
-              and item["filename"].endswith(".md")
-              and item["filename"] != "docs/OKF.md"
-          ]
+          paths = {}
+          for number, merged_at in merged.items():
+              review_date = datetime.fromisoformat(
+                  merged_at.replace("Z", "+00:00")
+              ).date().isoformat()
+              page = 1
+              while True:
+                  result = github_get(
+                      f"https://api.github.com/repos/{repository}/pulls/{number}/files"
+                      f"?per_page=100&page={page}"
+                  )
+                  for item in result:
+                      name = item["filename"]
+                      if (item["status"] != "removed" and name.startswith("docs/")
+                              and name.endswith(".md") and name != "docs/OKF.md"):
+                          paths[name] = review_date
+                  if len(result) < 100:
+                      break
+                  page += 1
 
           def frontmatter(path):
               try:
@@ -105,7 +110,7 @@ jobs:
               return front[:-5] + f"{key}: {value}\n---\n"
 
           changed = []
-          for path in paths:
+          for path, review_date in paths.items():
               parsed = frontmatter(path)
               if not parsed:
                   continue
@@ -127,14 +132,16 @@ jobs:
               print("No current OKF documents to certify.")
               raise SystemExit(0)
 
-          subprocess.run(["git", "config", "user.name", "ukiyo-bot"], check=True)
+          subprocess.run(["git", "config", "user.name", f"{os.environ['APP_SLUG']}[bot]"], check=True)
           subprocess.run(
-              ["git", "config", "user.email", "ukiyo-bot[bot]@users.noreply.github.com"],
+              ["git", "config", "user.email", f"{os.environ['APP_SLUG']}[bot]@users.noreply.github.com"],
               check=True,
           )
           subprocess.run(["git", "add", "--", *changed], check=True)
+          # [skip ci]: this commit touches docs/, so without it the push below
+          # would start this workflow a second time with nothing to certify.
           subprocess.run(
-              ["git", "commit", "-m", "docs: certify OKF documents after reviewed merge"],
+              ["git", "commit", "-m", "docs: certify OKF documents after reviewed merge [skip ci]"],
               check=True,
           )
           subprocess.run(["git", "push", "origin", "main"], check=True)
