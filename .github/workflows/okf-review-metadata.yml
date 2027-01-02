@@ -1,11 +1,10 @@
 name: Certify OKF documents after merge
 
-# pull_request_target, so the run's ref is the default branch: the signer app's
-# workload federation policy for this file trusts main only. It is safe here
-# because nothing from the pull request is checked out or executed.
+# Runs on the push to main that a merge produces, so the run's ref is main, which
+# the signer app's workload federation policy for this file trusts.
 on:
-  pull_request_target:
-    types: [closed]
+  push:
+    branches: [main]
     paths:
       - 'docs/**/*.md'
 
@@ -14,7 +13,6 @@ permissions:
 
 jobs:
   certify:
-    if: github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -36,8 +34,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           GH_REPOSITORY: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          MERGED_AT: ${{ github.event.pull_request.merged_at }}
+          PUSHED_SHAS: ${{ toJSON(github.event.commits.*.id) }}
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
         run: |
           python3 - <<'PY'
@@ -45,12 +42,7 @@ jobs:
           from datetime import datetime
 
           repository = os.environ["GH_REPOSITORY"]
-          pr_number = os.environ["PR_NUMBER"]
           token = os.environ["GH_TOKEN"]
-          review_date = datetime.fromisoformat(
-              os.environ["MERGED_AT"].replace("Z", "+00:00")
-          ).date().isoformat()
-
           def github_get(url):
               request = urllib.request.Request(
                   url,
@@ -63,28 +55,36 @@ jobs:
               with urllib.request.urlopen(request) as response:
                   return json.load(response)
 
+          # A pushed commit counts only when it is a pull request's merge result.
+          # A direct push, this workflow's own included, has no such PR.
+          merged = {}
+          for sha in json.loads(os.environ["PUSHED_SHAS"]):
+              for pull in github_get(f"https://api.github.com/repos/{repository}/commits/{sha}/pulls"):
+                  if (pull["merged_at"] and pull["merge_commit_sha"] == sha
+                          and pull["base"]["ref"] == "main"):
+                      merged[pull["number"]] = pull["merged_at"]
+
           # The PR's files endpoint is authoritative and does not require its
           # source-branch commit objects to remain available in the checkout.
-          files = []
-          page = 1
-          while True:
-              result = github_get(
-                  f"https://api.github.com/repos/{repository}/pulls/{pr_number}/files"
-                  f"?per_page=100&page={page}"
-              )
-              files.extend(result)
-              if len(result) < 100:
-                  break
-              page += 1
-
-          paths = [
-              item["filename"]
-              for item in files
-              if item["status"] != "removed"
-              and item["filename"].startswith("docs/")
-              and item["filename"].endswith(".md")
-              and item["filename"] != "docs/OKF.md"
-          ]
+          paths = {}
+          for number, merged_at in merged.items():
+              review_date = datetime.fromisoformat(
+                  merged_at.replace("Z", "+00:00")
+              ).date().isoformat()
+              page = 1
+              while True:
+                  result = github_get(
+                      f"https://api.github.com/repos/{repository}/pulls/{number}/files"
+                      f"?per_page=100&page={page}"
+                  )
+                  for item in result:
+                      name = item["filename"]
+                      if (item["status"] != "removed" and name.startswith("docs/")
+                              and name.endswith(".md") and name != "docs/OKF.md"):
+                          paths[name] = review_date
+                  if len(result) < 100:
+                      break
+                  page += 1
 
           def frontmatter(path):
               try:
@@ -110,7 +110,7 @@ jobs:
               return front[:-5] + f"{key}: {value}\n---\n"
 
           changed = []
-          for path in paths:
+          for path, review_date in paths.items():
               parsed = frontmatter(path)
               if not parsed:
                   continue
