@@ -2,14 +2,14 @@
 format: OKF-1
 id: adr-0009-device-rekeying
 version: 1
-status: proposed
+status: accepted
 created: 2027-01-01
 updated: 2027-01-01T11:09:00Z
 author: AI-generated (Claude Code)
 generator: Claude Code
-human_reviewed: false
-reviewer: null
-review_date: null
+human_reviewed: true
+reviewer: macmiranda
+review_date: 2027-01-02
 ---
 
 # ADR-0009: Re-keying a device whose long-term secret may be compromised
