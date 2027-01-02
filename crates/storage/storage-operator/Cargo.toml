@@ -1,0 +1,14 @@
+[package]
+name = "storage_operator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+storage_integrity = { path = "../storage-integrity" }
+storage_migration = { path = "../storage-migration" }
+storage_model = { path = "../storage-model" }
+storage_policy = { path = "../storage-policy" }
+storage_replication = { path = "../storage-replication" }
+storage_requirement = { path = "../storage-requirement" }
+storage_scheduler = { path = "../storage-scheduler" }
