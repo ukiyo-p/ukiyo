@@ -5,3 +5,5 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+archive_core = { path = "../archive-core" }
+storage_model = { path = "../storage/storage-model" }

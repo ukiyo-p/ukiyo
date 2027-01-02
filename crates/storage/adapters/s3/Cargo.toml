@@ -1,0 +1,17 @@
+[package]
+name = "s3_adapter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+http = "1"
+rust-s3 = { version = "0.39.2", default-features = false, features = [
+  "sync",
+  "sync-rustls-tls",
+] }
+storage_backend = { path = "../../storage-backend" }
+storage_model = { path = "../../storage-model" }
+
+[dev-dependencies]
+storage_contract = { path = "../../storage-contract" }
