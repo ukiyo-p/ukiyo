@@ -192,6 +192,22 @@ fn push_version(out: &mut Vec<u8>, version: WrappingVersion) {
     out.extend_from_slice(&version.0.to_be_bytes());
 }
 
+/// The agreement key used is always the recipient identity's own, so the version
+/// an envelope claims has to be that identity's version; otherwise a stale
+/// identity yields an envelope labelled with a generation it was not sealed under.
+fn require_identity_version(
+    recipient: &DeviceIdentity,
+    version: WrappingVersion,
+) -> Result<(), HierarchyError> {
+    if recipient.version != version {
+        return Err(HierarchyError::VersionMismatch {
+            expected: recipient.version,
+            found: version,
+        });
+    }
+    Ok(())
+}
+
 fn push_context(out: &mut Vec<u8>, recipient: &WrappingKind, version: WrappingVersion) {
     out.push(recipient.tag());
     push_field(out, recipient.id().as_bytes());
@@ -316,6 +332,7 @@ impl WrappingKey {
         authorized: &AuthorizedDevice,
         version: WrappingVersion,
     ) -> Result<Self, HierarchyError> {
+        require_identity_version(&authorized.identity, version)?;
         let recipient = authorized.identity.id.clone();
         let shared = x25519_shared_secret(
             &grantor.agreement_secret,
@@ -334,6 +351,7 @@ impl WrappingKey {
         peer: &DeviceIdentity,
         version: WrappingVersion,
     ) -> Result<Self, HierarchyError> {
+        require_identity_version(&member.identity, version)?;
         let recipient = member.identity.id.clone();
         let shared = x25519_shared_secret(&member.agreement_secret, &peer.agreement_public)?;
         Self::agreement_key(recipient, peer.id.clone(), version, &shared)
@@ -1308,8 +1326,33 @@ mod tests {
         let authorized =
             AuthorizedDevice::authorize(member.identity(), member.fingerprint()).unwrap();
         let first = WrappingKey::for_device(&owner, &authorized, FIRST).unwrap();
-        let second = WrappingKey::for_device(&owner, &authorized, SECOND).unwrap();
+        let rotated_member = DeviceKey::generate(DeviceId("member".into()), SECOND);
+        let rotated_authorized =
+            AuthorizedDevice::authorize(rotated_member.identity(), rotated_member.fingerprint())
+                .unwrap();
+        let second = WrappingKey::for_device(&owner, &rotated_authorized, SECOND).unwrap();
         assert_ne!(first.bytes, second.bytes, "a version is not a label");
+    }
+
+    #[test]
+    fn an_envelope_cannot_claim_a_version_its_recipient_identity_does_not_have() {
+        let owner = owner_device();
+        let member = member_device();
+        let authorized =
+            AuthorizedDevice::authorize(member.identity(), member.fingerprint()).unwrap();
+        let mismatch = Err(HierarchyError::VersionMismatch {
+            expected: FIRST,
+            found: SECOND,
+        });
+        assert_eq!(
+            WrappingKey::for_device(&owner, &authorized, SECOND).map(|key| key.bytes),
+            mismatch,
+            "a grantor holding a stale authorization cannot label a key with a newer version"
+        );
+        assert_eq!(
+            WrappingKey::from_agreement(&member, owner.identity(), SECOND).map(|key| key.bytes),
+            mismatch
+        );
     }
 
     #[test]
